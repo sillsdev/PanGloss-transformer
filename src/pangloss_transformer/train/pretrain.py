@@ -1,0 +1,1191 @@
+"""Universal morpheme-bundle transformer pretraining and WSD cooldown harness.
+
+Supports both ``.safetensors`` shards produced by ``pg-transformer fast-shard``
+and ``.pt`` shards storing pre-encoded readings. Stage 1 checkpoints natively
+persist ``ufeat_counts`` so downstream target collapse and Tier-1 Leipzig-to-UFeat
+seeding apply active-feature masking automatically without manual stamping.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import random
+import sys
+import time
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import torch
+
+from ..fast_parse.rust_frontend import read_safetensors
+from ..models.universal_enhancer import (
+    UniversalEnhancerConfig,
+    UniversalMorphEnhancer,
+)
+from ..schema.pangloss_u_v2 import UFEAT_V2_DIM
+from .finetune import (
+    SampledRootSoftmax,
+    WSDScheduler,
+    enable_fast_cuda,
+    length_bucketed_batches,
+    maybe_compile,
+    pad_bucket_len,
+)
+
+CKPT_FORMAT = "universal_enhancer_ckpt_v1"
+DEFAULT_SPECIAL_TOKS: tuple[str, ...] = ("<PAD>", "<UNK>", "<MASK>", "<UNPARSED>", "<BOS>", "<EOS>")
+
+
+def _parse_int_list(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    out: list[int] = []
+    for part in raw.replace(",", " ").split():
+        val = int(part)
+        if val <= 0:
+            raise ValueError(f"milestone must be positive, got {val}")
+        out.append(val)
+    return sorted(set(out))
+
+
+def _resolve_device(device_str: str | None = None) -> torch.device:
+    if device_str:
+        return torch.device(device_str)
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _list_shard_paths(data_dir: str | Path) -> list[Path]:
+    d = Path(data_dir)
+    manifest_path = d / "manifest.json"
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        entries = manifest.get("shards") or []
+        paths = [d / (e["file"] if isinstance(e, Mapping) else str(e)) for e in entries]
+        if paths:
+            return paths
+    st_paths = sorted(d.glob("shard_*.safetensors"))
+    if st_paths:
+        return st_paths
+    pt_paths = sorted(d.glob("shard_*.pt"))
+    if pt_paths:
+        return pt_paths
+    raise FileNotFoundError(f"no shard_*.safetensors or shard_*.pt files found in {d}")
+
+
+def _load_root_vocab(data_dir: str | Path) -> dict[str, Any]:
+    path = Path(data_dir) / "root_vocab.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"missing root_vocab.json in {data_dir}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if "vocab_size" not in data:
+        if "tokens" in data:
+            data["vocab_size"] = len(data["tokens"])
+        elif "id_to_lemma" in data:
+            data["vocab_size"] = len(data["id_to_lemma"])
+    if "freqs" not in data:
+        data["freqs"] = [1] * int(data["vocab_size"])
+    return data
+
+
+def _mock_labse_table(vocab_size: int, sem_dim: int, *, seed: int = 0) -> torch.Tensor:
+    gen = torch.Generator(device="cpu")
+    gen.manual_seed(seed)
+    table = torch.randn((vocab_size, sem_dim), generator=gen, dtype=torch.float32)
+    norms = table.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    table = table / norms
+    if vocab_size > 0:
+        table[0].zero_()
+    return table
+
+
+def _select_special_exclude_ids(root_vocab: Mapping[str, Any]) -> list[int]:
+    specials = root_vocab.get("special_toks") or root_vocab.get("special_tokens")
+    n_special = len(specials) if specials is not None else len(DEFAULT_SPECIAL_TOKS)
+    return list(range(n_special))
+
+
+def _normalize_ufeat_counts(
+    ufeat_counts: Sequence[int] | np.ndarray | torch.Tensor,
+    *,
+    n_ufeat: int,
+) -> torch.Tensor:
+    if isinstance(ufeat_counts, torch.Tensor):
+        counts_t = ufeat_counts.detach().cpu().to(dtype=torch.int64).reshape(-1).clone()
+    else:
+        counts_t = torch.as_tensor(np.asarray(ufeat_counts, dtype=np.int64).reshape(-1))
+    if counts_t.numel() != n_ufeat:
+        raise ValueError(f"ufeat_counts length {counts_t.numel()} != n_ufeat={n_ufeat}")
+    return counts_t
+
+
+def compute_shard_ufeat_counts(
+    data_dir: str | Path,
+    *,
+    n_ufeat: int = UFEAT_V2_DIM,
+) -> np.ndarray:
+    """Count occurrences of each ``UFEAT_V2`` atom across shards in ``data_dir``."""
+    shard_paths = _list_shard_paths(data_dir)
+    counts = np.zeros((n_ufeat,), dtype=np.int64)
+    for sp in shard_paths:
+        if sp.suffix == ".safetensors":
+            tensors = read_safetensors(sp)
+            f = np.asarray(tensors["ufeat_ids"], dtype=np.int64).ravel()
+        else:
+            data = torch.load(str(sp), map_location="cpu", weights_only=True)
+            f = data["rd_aff_feat_ids"].numpy().ravel()
+        f = f[(f >= 0) & (f < n_ufeat)]
+        if f.size > 0:
+            counts += np.bincount(f, minlength=n_ufeat)
+    return counts
+
+
+def _make_adamw(
+    param_groups: Sequence[dict[str, Any]],
+    *,
+    betas: tuple[float, float] = (0.9, 0.95),
+    eps: float = 1e-8,
+    is_cuda: bool = False,
+) -> torch.optim.AdamW:
+    return torch.optim.AdamW(list(param_groups), betas=betas, eps=eps, fused=is_cuda)
+
+
+def _save_pretrain_checkpoint(
+    path: Path,
+    *,
+    phase: str,
+    model: UniversalMorphEnhancer,
+    optimizer: torch.optim.Optimizer,
+    scheduler: WSDScheduler,
+    step: int,
+    sents_seen: int,
+    epoch: int,
+    shard_cursor: int,
+    batch_cursor: int,
+    saved_milestones: Sequence[int],
+    seed: int,
+    py_rng: random.Random,
+    data_dir: str,
+    ufeat_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
+    metrics: Mapping[str, Any] | None = None,
+    extra: Mapping[str, Any] | None = None,
+) -> Path:
+    """Save a resumable universal pretraining checkpoint with native ``ufeat_counts``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw_model = getattr(model, "_orig_mod", model)
+    payload: dict[str, Any] = {
+        "format": CKPT_FORMAT,
+        "phase": phase,
+        "cfg": asdict(raw_model.cfg),
+        "model_state": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
+        "optimizer_state": optimizer.state_dict(),
+        "scheduler_state": scheduler.state_dict(),
+        "step": int(step),
+        "sents_seen": int(sents_seen),
+        "epoch": int(epoch),
+        "shard_cursor": int(shard_cursor),
+        "batch_cursor": int(batch_cursor),
+        "saved_milestones": list(saved_milestones),
+        "seed": int(seed),
+        "rng_state_torch": torch.get_rng_state(),
+        "rng_state_py": py_rng.getstate(),
+        "data_dir": str(data_dir),
+        "metrics": dict(metrics) if metrics else {},
+        "saved_utc": datetime.now(UTC).isoformat(),
+    }
+    if ufeat_counts is not None:
+        payload["ufeat_counts"] = _normalize_ufeat_counts(
+            ufeat_counts, n_ufeat=raw_model.cfg.n_ufeat
+        )
+    if torch.cuda.is_available():
+        payload["rng_state_cuda"] = torch.cuda.get_rng_state().cpu()
+    if extra:
+        payload["extra"] = dict(extra)
+    torch.save(payload, str(path))
+    return path
+
+
+def load_universal_checkpoint(
+    ckpt_path: str | Path,
+    *,
+    device: torch.device | str = "cpu",
+) -> tuple[UniversalMorphEnhancer, dict[str, Any]]:
+    """Load a saved ``UniversalMorphEnhancer`` checkpoint and its full metadata dict."""
+    ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
+    if "cfg" not in ckpt or "model_state" not in ckpt:
+        raise ValueError(f"invalid universal checkpoint {ckpt_path}: missing cfg/model_state")
+    cfg = UniversalEnhancerConfig(**ckpt["cfg"])
+    model = UniversalMorphEnhancer(cfg).to(device)
+    model.load_state_dict(ckpt["model_state"], strict=True)
+    return model, ckpt
+
+
+# ---------------------------------------------------------------------------------------------
+# Shard Loader & CPU Batch Collator (supports .safetensors and .pt)
+# ---------------------------------------------------------------------------------------------
+class ShardBatchDataset:
+    """In-memory view of one ``shard_*.safetensors`` or ``shard_*.pt`` file."""
+
+    def __init__(self, shard_path: str | Path) -> None:
+        self.path = Path(shard_path)
+        if self.path.suffix == ".safetensors":
+            self._init_from_safetensors(self.path)
+        else:
+            self._init_from_pt(self.path)
+        self.sent_lens: list[int] = (
+            self.sent_tok_offsets[1:] - self.sent_tok_offsets[:-1]
+        ).tolist()
+
+    def _init_from_safetensors(self, path: Path) -> None:
+        tensors = read_safetensors(path)
+        sent_offs = np.asarray(tensors["sent_offsets"], dtype=np.int64)
+        root_ids = np.asarray(tensors["root_ids"], dtype=np.int64)
+        upos_ids = np.asarray(tensors["upos_ids"], dtype=np.int64)
+        ufeat_ids = np.asarray(tensors["ufeat_ids"], dtype=np.int64)
+        ufeat_offs = np.asarray(tensors["ufeat_offsets"], dtype=np.int64)
+
+        n_toks = int(root_ids.shape[0])
+        self.n_sents = int(sent_offs.shape[0]) - 1
+        self.n_tokens = n_toks
+        self.n_readings = n_toks
+        self.max_aff = 1
+
+        max_f = int(np.max(ufeat_offs[1:] - ufeat_offs[:-1])) if n_toks > 0 else 0
+        self.max_feats = max(1, max_f)
+        rd_aff_feat = np.full((n_toks, 1, self.max_feats), -1, dtype=np.int64)
+        for ti in range(n_toks):
+            a = int(ufeat_offs[ti])
+            b = int(ufeat_offs[ti + 1])
+            if b > a:
+                rd_aff_feat[ti, 0, : b - a] = ufeat_ids[a:b]
+
+        self.sent_tok_offsets = sent_offs
+        self.tok_rd_offsets = np.arange(n_toks + 1, dtype=np.int64)
+        self.tok_tgt_rid = np.arange(n_toks, dtype=np.int64)
+        self.rd_root_id = root_ids
+        self.rd_upos_id = upos_ids
+        self.rd_root_upos_id = upos_ids
+        self.rd_aff_feat_ids = rd_aff_feat
+        self.rd_aff_slot = np.zeros((n_toks, 1), dtype=np.int64)
+        self.rd_aff_ord = np.zeros((n_toks, 1), dtype=np.int64)
+        self.rd_aff_mask = np.any(rd_aff_feat >= 0, axis=2)
+
+    def _init_from_pt(self, path: Path) -> None:
+        data = torch.load(str(path), map_location="cpu", weights_only=True)
+        self.n_sents = int(data["n_sents"])
+        self.n_tokens = int(data["n_tokens"])
+        self.n_readings = int(data["n_readings"])
+        self.max_aff = int(data["max_aff"])
+        self.max_feats = int(data["max_feats"])
+
+        self.sent_tok_offsets = data["sent_tok_offsets"].numpy()
+        self.tok_rd_offsets = data["tok_rd_offsets"].numpy()
+        self.tok_tgt_rid = data["tok_tgt_rid"].numpy()
+        self.rd_root_id = data["rd_root_id"].numpy()
+        self.rd_upos_id = data["rd_upos_id"].numpy()
+        self.rd_root_upos_id = data["rd_root_upos_id"].numpy()
+        self.rd_aff_feat_ids = data["rd_aff_feat_ids"].numpy()
+        self.rd_aff_slot = data["rd_aff_slot"].numpy()
+        self.rd_aff_ord = data["rd_aff_ord"].numpy()
+        self.rd_aff_mask = data["rd_aff_mask"].numpy()
+
+    def collate_batch(
+        self,
+        sent_indices: Sequence[int],
+        *,
+        device: torch.device,
+        mask_prob: float = 0.15,
+        max_seq_len: int = 128,
+        py_rng: random.Random,
+        pad_to_bucket: bool = False,
+        fixed_buckets: tuple[int, ...] = (32, 64, 96, 128),
+    ) -> dict[str, Any]:
+        """Collate a batch of sentences on CPU with zero CUDA synchronization."""
+        b_sz = len(sent_indices)
+        raw_max_t = max(min(self.sent_lens[i], max_seq_len) for i in sent_indices)
+        t_b = pad_bucket_len(raw_max_t, fixed_buckets) if pad_to_bucket else raw_max_t
+        t_b = min(max(1, t_b), max_seq_len)
+
+        valid_mask = np.zeros((b_sz, t_b), dtype=bool)
+        masked_pos = np.zeros((b_sz, t_b), dtype=bool)
+        tgt_root_ids = np.zeros((b_sz, t_b), dtype=np.int64)
+        tgt_upos_ids = np.zeros((b_sz, t_b), dtype=np.int64)
+        tgt_ufeat = np.zeros((b_sz, t_b, UFEAT_V2_DIM), dtype=np.float32)
+
+        tok_pos_list: list[int] = []
+        tok_w_list: list[float] = []
+        ctx_rids: list[int] = []
+        valid_coords: list[tuple[int, int]] = []
+
+        s_offs = self.sent_tok_offsets
+        t_offs = self.tok_rd_offsets
+        t_tgt = self.tok_tgt_rid
+        rd_root = self.rd_root_id
+        rd_upos = self.rd_upos_id
+        rd_aff_feat = self.rd_aff_feat_ids
+
+        for bi, si in enumerate(sent_indices):
+            ts = int(s_offs[si])
+            te = min(int(s_offs[si + 1]), ts + t_b)
+            slen = te - ts
+            if slen <= 0:
+                continue
+            valid_mask[bi, :slen] = True
+            for ti in range(slen):
+                if py_rng.random() < mask_prob:
+                    masked_pos[bi, ti] = True
+                valid_coords.append((bi, ti))
+
+        if not masked_pos.any() and valid_coords:
+            bi0, ti0 = py_rng.choice(valid_coords)
+            masked_pos[bi0, ti0] = True
+
+        for bi, si in enumerate(sent_indices):
+            ts = int(s_offs[si])
+            te = min(int(s_offs[si + 1]), ts + t_b)
+            for ti in range(te - ts):
+                tid = ts + ti
+                if masked_pos[bi, ti]:
+                    gold_rid = int(t_tgt[tid])
+                    tgt_root_ids[bi, ti] = int(rd_root[gold_rid])
+                    tgt_upos_ids[bi, ti] = int(rd_upos[gold_rid])
+                    f_mat = rd_aff_feat[gold_rid]
+                    for j in range(f_mat.shape[0]):
+                        row = f_mat[j]
+                        for fi in range(row.shape[0]):
+                            fid = int(row[fi])
+                            if 0 <= fid < UFEAT_V2_DIM:
+                                tgt_ufeat[bi, ti, fid] = 1.0
+                else:
+                    rs = int(t_offs[tid])
+                    re_ = int(t_offs[tid + 1])
+                    nr = re_ - rs
+                    if nr > 0:
+                        w = 1.0 / float(nr)
+                        flat_pos = bi * t_b + ti
+                        for rid in range(rs, re_):
+                            tok_pos_list.append(flat_pos)
+                            tok_w_list.append(w)
+                            ctx_rids.append(rid)
+
+        non_block = device.type == "cuda"
+        if ctx_rids:
+            rid_arr = np.asarray(ctx_rids, dtype=np.int64)
+            readings = {
+                "root_id": torch.from_numpy(self.rd_root_id[rid_arr].astype(np.int64)).to(
+                    device, non_blocking=non_block
+                ),
+                "upos_id": torch.from_numpy(self.rd_upos_id[rid_arr].astype(np.int64)).to(
+                    device, non_blocking=non_block
+                ),
+                "root_upos_id": torch.from_numpy(self.rd_root_upos_id[rid_arr].astype(np.int64)).to(
+                    device, non_blocking=non_block
+                ),
+                "aff_feat_ids": torch.from_numpy(self.rd_aff_feat_ids[rid_arr].astype(np.int64)).to(
+                    device, non_blocking=non_block
+                ),
+                "aff_slot": torch.from_numpy(self.rd_aff_slot[rid_arr].astype(np.int64)).to(
+                    device, non_blocking=non_block
+                ),
+                "aff_ord": torch.from_numpy(self.rd_aff_ord[rid_arr].astype(np.int64)).to(
+                    device, non_blocking=non_block
+                ),
+                "aff_mask": torch.from_numpy(self.rd_aff_mask[rid_arr]).to(
+                    device, non_blocking=non_block
+                ),
+            }
+            tok_pos = torch.tensor(tok_pos_list, dtype=torch.long).to(
+                device, non_blocking=non_block
+            )
+            tok_weights = torch.tensor(tok_w_list, dtype=torch.float32).to(
+                device, non_blocking=non_block
+            )
+        else:
+            k_aff = max(1, self.max_aff)
+            k_f = max(1, self.max_feats)
+            readings = {
+                "root_id": torch.zeros((0,), dtype=torch.long, device=device),
+                "upos_id": torch.zeros((0,), dtype=torch.long, device=device),
+                "root_upos_id": torch.zeros((0,), dtype=torch.long, device=device),
+                "aff_feat_ids": torch.full((0, k_aff, k_f), -1, dtype=torch.long, device=device),
+                "aff_slot": torch.zeros((0, k_aff), dtype=torch.long, device=device),
+                "aff_ord": torch.zeros((0, k_aff), dtype=torch.long, device=device),
+                "aff_mask": torch.zeros((0, k_aff), dtype=torch.bool, device=device),
+            }
+            tok_pos = torch.zeros((0,), dtype=torch.long, device=device)
+            tok_weights = torch.zeros((0,), dtype=torch.float32, device=device)
+
+        return {
+            "B": b_sz,
+            "T": t_b,
+            "valid_mask": torch.from_numpy(valid_mask).to(device, non_blocking=non_block),
+            "masked_pos": torch.from_numpy(masked_pos).to(device, non_blocking=non_block),
+            "tok_pos": tok_pos,
+            "tok_weights": tok_weights,
+            "readings": readings,
+            "tgt_root_ids": torch.from_numpy(tgt_root_ids).to(device, non_blocking=non_block),
+            "tgt_upos_ids": torch.from_numpy(tgt_upos_ids).to(device, non_blocking=non_block),
+            "tgt_ufeat": torch.from_numpy(tgt_ufeat).to(device, non_blocking=non_block),
+        }
+
+
+def _load_labse_table(
+    labse_path: str | Path | None,
+    vocab_size: int,
+    sem_dim: int,
+    device: torch.device,
+    *,
+    mock_labse: bool = False,
+) -> torch.Tensor:
+    if mock_labse:
+        return _mock_labse_table(vocab_size, sem_dim).to(device)
+    if labse_path is None:
+        raise ValueError("missing --labse-table (pass --mock-labse for synthetic CPU runs)")
+    table = torch.load(str(labse_path), map_location=device, weights_only=True).to(
+        dtype=torch.float32
+    )
+    if table.shape != (vocab_size, sem_dim):
+        raise ValueError(f"labse_table shape {tuple(table.shape)} != ({vocab_size}, {sem_dim})")
+    return table
+
+
+# ---------------------------------------------------------------------------------------------
+# Shared Pretrain / Cooldown Execution Engine
+# ---------------------------------------------------------------------------------------------
+def _run_wsd_training_loop(
+    *,
+    phase: str,
+    model: UniversalMorphEnhancer,
+    train_model: torch.nn.Module,
+    optimizer: torch.optim.Optimizer,
+    scheduler: WSDScheduler,
+    sampler: SampledRootSoftmax,
+    labse_table: torch.Tensor,
+    shard_paths: list[Path],
+    exclude_ids: list[int],
+    device: torch.device,
+    data_dir: str,
+    ufeat_counts: Sequence[int] | np.ndarray | torch.Tensor | None,
+    batch_size: int,
+    mask_prob: float,
+    k_neg: int,
+    grad_clip: float,
+    w_root: float,
+    w_upos: float,
+    w_ufeat: float,
+    seed: int,
+    py_rng: random.Random,
+    start_step: int,
+    start_sents: int,
+    start_epoch: int,
+    start_shard_cursor: int,
+    start_batch_cursor: int,
+    max_sents: int | None,
+    max_steps: int | None,
+    milestones: list[int],
+    saved_milestones: list[int],
+    out_dir: Path | None,
+    out_ckpt: Path | None,
+    log_every: int,
+    compile_model: bool,
+    extra_meta: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    is_cuda = device.type == "cuda"
+    model.train()
+
+    step = int(start_step)
+    sents_seen = int(start_sents)
+    epoch = int(start_epoch)
+    shard_cursor = int(start_shard_cursor)
+    batch_cursor = int(start_batch_cursor)
+    milestones_done = list(saved_milestones)
+    milestone_paths: list[str] = []
+
+    steps_run = 0
+    sents_run = 0
+    acc_loss = torch.zeros((), dtype=torch.float32, device=device)
+    acc_root = torch.zeros((), dtype=torch.float32, device=device)
+    acc_upos = torch.zeros((), dtype=torch.float32, device=device)
+    acc_ufeat = torch.zeros((), dtype=torch.float32, device=device)
+    acc_steps = 0
+
+    last_loss = float("nan")
+    last_root = float("nan")
+    last_upos = float("nan")
+    last_ufeat = float("nan")
+    last_lr_scale = scheduler.lr_scale()
+    t0 = time.perf_counter()
+
+    def _done() -> bool:
+        if max_steps is not None and steps_run >= max_steps:
+            return True
+        return max_sents is not None and sents_seen >= max_sents
+
+    while not _done():
+        if shard_cursor >= len(shard_paths):
+            shard_cursor = 0
+            batch_cursor = 0
+            epoch += 1
+        shard = ShardBatchDataset(shard_paths[shard_cursor])
+        shard_rng = random.Random((int(seed) * 1_000_003) ^ (epoch * 10_007) ^ shard_cursor)
+        batches = length_bucketed_batches(shard.sent_lens, batch_size, rng=shard_rng)
+        if batch_cursor >= len(batches):
+            shard_cursor += 1
+            batch_cursor = 0
+            continue
+        exhausted_shard = True
+        for bi in range(batch_cursor, len(batches)):
+            if _done():
+                batch_cursor = bi
+                exhausted_shard = False
+                break
+            idx_chunk = batches[bi]
+            batch = shard.collate_batch(
+                idx_chunk,
+                device=device,
+                mask_prob=mask_prob,
+                max_seq_len=model.cfg.max_seq_len,
+                py_rng=py_rng,
+                pad_to_bucket=compile_model,
+            )
+
+            last_lr_scale = scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=is_cuda):
+                drop_mask = (
+                    model.sample_delta_drop_mask(model.delta_root.size(0), device)
+                    if model.delta_root is not None
+                    else None
+                )
+                h = train_model(
+                    batch["B"],
+                    batch["T"],
+                    batch["tok_pos"],
+                    batch["tok_weights"],
+                    batch["readings"],
+                    labse_table,
+                    valid_mask=batch["valid_mask"],
+                    masked_pos=batch["masked_pos"],
+                    drop_mask=drop_mask,
+                    apply_bundle_flatten=True,
+                )
+                losses = model.compute_pretrain_loss(
+                    h,
+                    batch["masked_pos"],
+                    batch["tgt_root_ids"],
+                    batch["tgt_upos_ids"],
+                    batch["tgt_ufeat"],
+                    labse_table,
+                    sampler,
+                    exclude_ids=exclude_ids,
+                    drop_mask=drop_mask,
+                    k_neg=k_neg,
+                    w_root=w_root,
+                    w_upos=w_upos,
+                    w_ufeat=w_ufeat,
+                )
+                loss = losses["loss"]
+
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            optimizer.step()
+
+            acc_loss = acc_loss + loss.detach()
+            acc_root = acc_root + losses["loss_root"].detach()
+            acc_upos = acc_upos + losses["loss_upos"].detach()
+            acc_ufeat = acc_ufeat + losses["loss_ufeat"].detach()
+            acc_steps += 1
+
+            step += 1
+            steps_run += 1
+            bs_actual = len(idx_chunk)
+            sents_seen += bs_actual
+            sents_run += bs_actual
+            if bi == len(batches) - 1:
+                next_shard_cursor = shard_cursor + 1
+                next_batch_cursor = 0
+            else:
+                next_shard_cursor = shard_cursor
+                next_batch_cursor = bi + 1
+
+            if log_every > 0 and steps_run % log_every == 0:
+                last_loss = float(acc_loss.item()) / float(acc_steps)
+                last_root = float(acc_root.item()) / float(acc_steps)
+                last_upos = float(acc_upos.item()) / float(acc_steps)
+                last_ufeat = float(acc_ufeat.item()) / float(acc_steps)
+                acc_loss.zero_()
+                acc_root.zero_()
+                acc_upos.zero_()
+                acc_ufeat.zero_()
+                acc_steps = 0
+                dt = time.perf_counter() - t0
+                print(
+                    f"  [{phase} step={step} sents={sents_seen} ph={scheduler.phase} "
+                    f"lr_sc={last_lr_scale:.4f}] loss={last_loss:.4f} "
+                    f"(root={last_root:.4f} upos={last_upos:.4f} ufeat={last_ufeat:.4f}) "
+                    f"({sents_run / max(dt, 1e-6):.1f} sent/s)",
+                    flush=True,
+                )
+
+            if out_dir is not None and milestones:
+                for m in milestones:
+                    if sents_seen >= m and m not in milestones_done:
+                        milestones_done.append(m)
+                        mp = out_dir / f"stable_{m}.pt"
+                        _save_pretrain_checkpoint(
+                            mp,
+                            phase=phase,
+                            model=model,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            step=step,
+                            sents_seen=sents_seen,
+                            epoch=epoch,
+                            shard_cursor=next_shard_cursor,
+                            batch_cursor=next_batch_cursor,
+                            saved_milestones=milestones_done,
+                            seed=seed,
+                            py_rng=py_rng,
+                            data_dir=data_dir,
+                            ufeat_counts=ufeat_counts,
+                            metrics={"lr_scale": last_lr_scale},
+                            extra=extra_meta,
+                        )
+                        milestone_paths.append(str(mp))
+
+        if exhausted_shard:
+            shard_cursor += 1
+            batch_cursor = 0
+
+    if acc_steps > 0:
+        last_loss = float(acc_loss.item()) / float(acc_steps)
+        last_root = float(acc_root.item()) / float(acc_steps)
+        last_upos = float(acc_upos.item()) / float(acc_steps)
+        last_ufeat = float(acc_ufeat.item()) / float(acc_steps)
+
+    wall_s = round(time.perf_counter() - t0, 3)
+    metrics: dict[str, Any] = {
+        "phase": phase,
+        "scheduler_phase": scheduler.phase,
+        "step": step,
+        "steps_run": steps_run,
+        "sents_seen": sents_seen,
+        "sents_run": sents_run,
+        "epoch": epoch,
+        "shard_cursor": shard_cursor,
+        "batch_cursor": batch_cursor,
+        "loss": round(last_loss, 6) if math.isfinite(last_loss) else None,
+        "loss_root": round(last_root, 6) if math.isfinite(last_root) else None,
+        "loss_upos": round(last_upos, 6) if math.isfinite(last_upos) else None,
+        "loss_ufeat": round(last_ufeat, 6) if math.isfinite(last_ufeat) else None,
+        "last_lr_scale": round(last_lr_scale, 6),
+        "final_lrs": [round(float(pg["lr"]), 10) for pg in optimizer.param_groups],
+        "wall_s": wall_s,
+        "milestones_saved": milestone_paths,
+        "has_ufeat_counts": ufeat_counts is not None,
+    }
+
+    if out_ckpt is not None:
+        _save_pretrain_checkpoint(
+            out_ckpt,
+            phase=phase,
+            model=model,
+            optimizer=optimizer,
+            scheduler=scheduler,
+            step=step,
+            sents_seen=sents_seen,
+            epoch=epoch,
+            shard_cursor=shard_cursor,
+            batch_cursor=batch_cursor,
+            saved_milestones=milestones_done,
+            seed=seed,
+            py_rng=py_rng,
+            data_dir=data_dir,
+            ufeat_counts=ufeat_counts,
+            metrics=metrics,
+            extra=extra_meta,
+        )
+        metrics["out_ckpt"] = str(out_ckpt)
+
+    return metrics
+
+
+def run_pretrain(
+    *,
+    data_dir: str | Path,
+    out_dir: str | Path,
+    labse_table_path: str | Path | None = None,
+    mock_labse: bool = False,
+    resume_ckpt: str | Path | None = None,
+    out_ckpt: str | Path | None = None,
+    d_model: int = 192,
+    n_layers: int = 4,
+    n_heads: int = 6,
+    d_ff: int = 512,
+    sem_dim: int = 768,
+    sem_bottleneck: int = 64,
+    max_seq_len: int = 128,
+    dropout: float = 0.1,
+    delta_dropout: float = 0.30,
+    delta_wd: float = 1.0,
+    bundle_flatten_p: float = 0.30,
+    lr: float = 3e-4,
+    weight_decay: float = 0.01,
+    warmup_steps: int = 2000,
+    min_lr_ratio: float = 0.08,
+    batch_size: int = 64,
+    mask_prob: float = 0.15,
+    k_neg: int = 4096,
+    grad_clip: float = 1.0,
+    w_root: float = 1.0,
+    w_upos: float = 1.0,
+    w_ufeat: float = 1.0,
+    max_sents: int | None = None,
+    max_steps: int | None = None,
+    milestones: list[int] | None = None,
+    log_every: int = 100,
+    seed: int = 42,
+    compile_model: bool = False,
+    inductor_cache_dir: str | None = None,
+    device_str: str | None = None,
+) -> dict[str, Any]:
+    """Pretrain ``UniversalMorphEnhancer`` on ``PanGloss-U v2`` shards (WSD plateau)."""
+    enable_fast_cuda(inductor_cache_dir=inductor_cache_dir)
+    device = _resolve_device(device_str)
+    is_cuda = device.type == "cuda"
+
+    shard_paths = _list_shard_paths(data_dir)
+    root_vocab = _load_root_vocab(data_dir)
+    n_roots = int(root_vocab["vocab_size"])
+
+    labse_table = _load_labse_table(
+        labse_table_path, n_roots, sem_dim, device, mock_labse=mock_labse
+    )
+    exclude_ids = _select_special_exclude_ids(root_vocab)
+    freqs = torch.tensor(root_vocab["freqs"], dtype=torch.float64, device=device)
+    eff_k_neg = min(int(k_neg), max(1, n_roots - len(exclude_ids)))
+    sampler = SampledRootSoftmax(
+        n_roots,
+        root_freqs=freqs,
+        k_neg=eff_k_neg,
+        exclude_ids=exclude_ids,
+    ).to(device)
+
+    out_d = Path(out_dir)
+    out_d.mkdir(parents=True, exist_ok=True)
+    final_ckpt = Path(out_ckpt) if out_ckpt is not None else (out_d / "stable_last.pt")
+
+    if resume_ckpt is not None:
+        model, ckpt = load_universal_checkpoint(resume_ckpt, device=device)
+        if ckpt.get("phase") == "cooldown":
+            raise ValueError(
+                f"refusing to resume cooldown checkpoint {resume_ckpt} as stable pretraining"
+            )
+        if model.cfg.n_roots != n_roots:
+            raise ValueError(f"checkpoint n_roots={model.cfg.n_roots} != root_vocab={n_roots}")
+        optimizer = _make_adamw(
+            model.param_groups(lr=lr, weight_decay=weight_decay), is_cuda=is_cuda
+        )
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+        scheduler = WSDScheduler(optimizer, warmup_steps=warmup_steps, min_lr_ratio=min_lr_ratio)
+        scheduler.load_state_dict(ckpt["scheduler_state"])
+        start_step = int(ckpt["step"])
+        start_sents = int(ckpt["sents_seen"])
+        start_epoch = int(ckpt.get("epoch", 0))
+        start_shard_cursor = int(ckpt.get("shard_cursor", 0))
+        start_batch_cursor = int(ckpt.get("batch_cursor", 0))
+        saved_milestones = list(ckpt.get("saved_milestones", []))
+        seed = int(ckpt.get("seed", seed))
+        py_rng = random.Random(seed)
+        if "rng_state_py" in ckpt:
+            py_rng.setstate(ckpt["rng_state_py"])
+        if "rng_state_torch" in ckpt:
+            torch.set_rng_state(ckpt["rng_state_torch"].cpu())
+        if is_cuda and "rng_state_cuda" in ckpt:
+            torch.cuda.set_rng_state(ckpt["rng_state_cuda"].cpu())
+        ufeat_counts = ckpt.get("ufeat_counts")
+        if ufeat_counts is None:
+            ufeat_counts = compute_shard_ufeat_counts(data_dir, n_ufeat=model.cfg.n_ufeat)
+    else:
+        torch.manual_seed(seed)
+        py_rng = random.Random(seed)
+        cfg = UniversalEnhancerConfig(
+            d_model=d_model,
+            n_layers=n_layers,
+            n_heads=n_heads,
+            d_ff=d_ff,
+            sem_dim=sem_dim,
+            sem_bottleneck=sem_bottleneck,
+            delta_dropout=delta_dropout,
+            delta_wd=delta_wd,
+            bundle_flatten_p=bundle_flatten_p,
+            dropout=dropout,
+            max_seq_len=max_seq_len,
+            n_roots=n_roots,
+        )
+        model = UniversalMorphEnhancer(cfg).to(device)
+        optimizer = _make_adamw(
+            model.param_groups(lr=lr, weight_decay=weight_decay), is_cuda=is_cuda
+        )
+        scheduler = WSDScheduler(
+            optimizer,
+            warmup_steps=warmup_steps,
+            min_lr_ratio=min_lr_ratio,
+            decay_start_step=None,
+        )
+        start_step = 0
+        start_sents = 0
+        start_epoch = 0
+        start_shard_cursor = 0
+        start_batch_cursor = 0
+        saved_milestones = []
+        ufeat_counts = compute_shard_ufeat_counts(data_dir, n_ufeat=model.cfg.n_ufeat)
+
+    train_model = maybe_compile(model, enabled=compile_model, mode="default", dynamic=True)
+    return _run_wsd_training_loop(
+        phase="stable",
+        model=model,
+        train_model=train_model,
+        optimizer=optimizer,
+        scheduler=scheduler,
+        sampler=sampler,
+        labse_table=labse_table,
+        shard_paths=shard_paths,
+        exclude_ids=exclude_ids,
+        device=device,
+        data_dir=str(data_dir),
+        ufeat_counts=ufeat_counts,
+        batch_size=batch_size,
+        mask_prob=mask_prob,
+        k_neg=eff_k_neg,
+        grad_clip=grad_clip,
+        w_root=w_root,
+        w_upos=w_upos,
+        w_ufeat=w_ufeat,
+        seed=seed,
+        py_rng=py_rng,
+        start_step=start_step,
+        start_sents=start_sents,
+        start_epoch=start_epoch,
+        start_shard_cursor=start_shard_cursor,
+        start_batch_cursor=start_batch_cursor,
+        max_sents=max_sents,
+        max_steps=max_steps,
+        milestones=list(milestones or []),
+        saved_milestones=saved_milestones,
+        out_dir=out_d,
+        out_ckpt=final_ckpt,
+        log_every=log_every,
+        compile_model=compile_model,
+    )
+
+
+def run_cooldown(
+    *,
+    from_ckpt: str | Path,
+    out_ckpt: str | Path,
+    data_dir: str | Path | None = None,
+    labse_table_path: str | Path | None = None,
+    mock_labse: bool = False,
+    cooldown_sents: int | None = None,
+    cooldown_steps: int | None = None,
+    decay_style: str = "1-sqrt",
+    min_lr_ratio: float = 0.08,
+    batch_size: int = 64,
+    mask_prob: float = 0.15,
+    k_neg: int = 4096,
+    grad_clip: float = 1.0,
+    w_root: float = 1.0,
+    w_upos: float = 1.0,
+    w_ufeat: float = 1.0,
+    log_every: int = 50,
+    compile_model: bool = False,
+    inductor_cache_dir: str | None = None,
+    device_str: str | None = None,
+) -> dict[str, Any]:
+    """Branch a non-mutating WSD cooldown from a saved stable checkpoint."""
+    src_p = Path(from_ckpt).resolve()
+    dst_p = Path(out_ckpt).resolve()
+    if src_p == dst_p:
+        raise ValueError(
+            f"--out-ckpt ({dst_p}) must differ from --from-ckpt ({src_p}) "
+            "so cooldown never mutates the stable checkpoint"
+        )
+    if not src_p.is_file():
+        raise FileNotFoundError(f"missing source checkpoint: {src_p}")
+    parent_sha = _sha256_file(src_p)
+
+    enable_fast_cuda(inductor_cache_dir=inductor_cache_dir)
+    device = _resolve_device(device_str)
+    is_cuda = device.type == "cuda"
+
+    model, ckpt = load_universal_checkpoint(src_p, device=device)
+    eff_data_dir = str(data_dir if data_dir is not None else ckpt.get("data_dir", ""))
+    if not eff_data_dir:
+        raise ValueError("missing --data-dir and checkpoint has no recorded data_dir")
+
+    shard_paths = _list_shard_paths(eff_data_dir)
+    root_vocab = _load_root_vocab(eff_data_dir)
+    n_roots = int(root_vocab["vocab_size"])
+
+    labse_table = _load_labse_table(
+        labse_table_path, n_roots, model.cfg.sem_dim, device, mock_labse=mock_labse
+    )
+    exclude_ids = _select_special_exclude_ids(root_vocab)
+    freqs = torch.tensor(root_vocab["freqs"], dtype=torch.float64, device=device)
+    eff_k_neg = min(int(k_neg), max(1, n_roots - len(exclude_ids)))
+    sampler = SampledRootSoftmax(
+        n_roots,
+        root_freqs=freqs,
+        k_neg=eff_k_neg,
+        exclude_ids=exclude_ids,
+    ).to(device)
+
+    optimizer = _make_adamw(model.param_groups(lr=1e-4, weight_decay=0.01), is_cuda=is_cuda)
+    optimizer.load_state_dict(ckpt["optimizer_state"])
+
+    stable_sched = WSDScheduler(optimizer, warmup_steps=0, min_lr_ratio=min_lr_ratio)
+    stable_sched.load_state_dict(ckpt["scheduler_state"])
+    if cooldown_steps is not None:
+        decay_steps = max(1, int(cooldown_steps))
+    elif cooldown_sents is not None:
+        decay_steps = max(1, int(math.ceil(int(cooldown_sents) / max(1, batch_size))))
+    else:
+        parent_sents = max(batch_size, int(ckpt.get("sents_seen", batch_size)))
+        decay_steps = max(1, int(math.ceil(0.10 * parent_sents / max(1, batch_size))))
+
+    cool_sched = stable_sched.branch_cooldown(
+        decay_steps,
+        optimizer=optimizer,
+        decay_style=decay_style,
+        min_lr_ratio=min_lr_ratio,
+    )
+
+    seed = int(ckpt.get("seed", 42))
+    py_rng = random.Random(seed)
+    if "rng_state_py" in ckpt:
+        py_rng.setstate(ckpt["rng_state_py"])
+    if "rng_state_torch" in ckpt:
+        torch.set_rng_state(ckpt["rng_state_torch"].cpu())
+    if is_cuda and "rng_state_cuda" in ckpt:
+        torch.cuda.set_rng_state(ckpt["rng_state_cuda"].cpu())
+
+    ufeat_counts = ckpt.get("ufeat_counts")
+    if ufeat_counts is None:
+        ufeat_counts = compute_shard_ufeat_counts(eff_data_dir, n_ufeat=model.cfg.n_ufeat)
+
+    parent_step = int(ckpt["step"])
+    parent_sents_seen = int(ckpt["sents_seen"])
+    extra_meta = {
+        "parent_ckpt": str(src_p),
+        "parent_sha256": parent_sha,
+        "parent_step": parent_step,
+        "parent_sents_seen": parent_sents_seen,
+        "decay_style": decay_style,
+        "decay_steps": decay_steps,
+        "min_lr_ratio": min_lr_ratio,
+    }
+    train_model = maybe_compile(model, enabled=compile_model, mode="default", dynamic=True)
+    res = _run_wsd_training_loop(
+        phase="cooldown",
+        model=model,
+        train_model=train_model,
+        optimizer=optimizer,
+        scheduler=cool_sched,
+        sampler=sampler,
+        labse_table=labse_table,
+        shard_paths=shard_paths,
+        exclude_ids=exclude_ids,
+        device=device,
+        data_dir=eff_data_dir,
+        ufeat_counts=ufeat_counts,
+        batch_size=batch_size,
+        mask_prob=mask_prob,
+        k_neg=eff_k_neg,
+        grad_clip=grad_clip,
+        w_root=w_root,
+        w_upos=w_upos,
+        w_ufeat=w_ufeat,
+        seed=seed,
+        py_rng=py_rng,
+        start_step=parent_step,
+        start_sents=parent_sents_seen,
+        start_epoch=int(ckpt.get("epoch", 0)),
+        start_shard_cursor=int(ckpt.get("shard_cursor", 0)),
+        start_batch_cursor=int(ckpt.get("batch_cursor", 0)),
+        max_sents=None,
+        max_steps=decay_steps,
+        milestones=[],
+        saved_milestones=list(ckpt.get("saved_milestones", [])),
+        out_dir=None,
+        out_ckpt=dst_p,
+        log_every=log_every,
+        compile_model=compile_model,
+        extra_meta=extra_meta,
+    )
+    res.update(extra_meta)
+    return res
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(
+        prog="python -m pangloss_transformer.train.pretrain",
+        description="Universal morpheme-bundle transformer pretraining and WSD cooldown harness.",
+    )
+    sub = ap.add_subparsers(dest="command", required=True)
+
+    p_pre = sub.add_parser("pretrain", help="Train on PanGloss-U v2 shards (WSD warmup -> stable).")
+    p_pre.add_argument(
+        "--data-dir", required=True, help="Directory with shards and root_vocab.json."
+    )
+    p_pre.add_argument(
+        "--out-dir", required=True, help="Output directory for milestone checkpoints."
+    )
+    p_pre.add_argument("--labse-table", default=None, help="Path to labse_table.pt [V, sem_dim].")
+    p_pre.add_argument("--mock-labse", action="store_true", help="Use deterministic mock vectors.")
+    p_pre.add_argument("--resume", default=None, help="Resume stable WSD checkpoint (.pt).")
+    p_pre.add_argument("--out-ckpt", default=None, help="Final checkpoint path.")
+    p_pre.add_argument("--d-model", type=int, default=192)
+    p_pre.add_argument("--n-layers", type=int, default=4)
+    p_pre.add_argument("--n-heads", type=int, default=6)
+    p_pre.add_argument("--d-ff", type=int, default=512)
+    p_pre.add_argument("--sem-dim", type=int, default=768)
+    p_pre.add_argument("--sem-bottleneck", type=int, default=64)
+    p_pre.add_argument("--max-seq-len", type=int, default=128)
+    p_pre.add_argument("--dropout", type=float, default=0.1)
+    p_pre.add_argument("--delta-dropout", type=float, default=0.30)
+    p_pre.add_argument("--delta-wd", type=float, default=1.0)
+    p_pre.add_argument("--bundle-flatten-p", type=float, default=0.30)
+    p_pre.add_argument("--lr", type=float, default=3e-4)
+    p_pre.add_argument("--weight-decay", type=float, default=0.01)
+    p_pre.add_argument("--warmup-steps", type=int, default=2000)
+    p_pre.add_argument("--min-lr-ratio", type=float, default=0.08)
+    p_pre.add_argument("--batch-size", type=int, default=64)
+    p_pre.add_argument("--mask-prob", type=float, default=0.15)
+    p_pre.add_argument("--k-neg", type=int, default=4096)
+    p_pre.add_argument("--grad-clip", type=float, default=1.0)
+    p_pre.add_argument("--w-root", type=float, default=1.0)
+    p_pre.add_argument("--w-upos", type=float, default=1.0)
+    p_pre.add_argument("--w-ufeat", type=float, default=1.0)
+    p_pre.add_argument("--max-sents", type=int, default=None)
+    p_pre.add_argument("--max-steps", type=int, default=None)
+    p_pre.add_argument("--milestones", type=str, default="250000,1000000,5000000")
+    p_pre.add_argument("--log-every", type=int, default=100)
+    p_pre.add_argument("--seed", type=int, default=42)
+    p_pre.add_argument("--compile", action="store_true")
+    p_pre.add_argument("--inductor-cache-dir", default=None)
+    p_pre.add_argument("--device", default=None)
+
+    p_cool = sub.add_parser("cooldown", help="Branch a non-mutating WSD cooldown.")
+    p_cool.add_argument("--from-ckpt", required=True)
+    p_cool.add_argument("--out-ckpt", required=True)
+    p_cool.add_argument("--data-dir", default=None)
+    p_cool.add_argument("--labse-table", default=None)
+    p_cool.add_argument("--mock-labse", action="store_true")
+    p_cool.add_argument("--cooldown-sents", type=int, default=None)
+    p_cool.add_argument("--cooldown-steps", type=int, default=None)
+    p_cool.add_argument("--decay-style", choices=["linear", "1-sqrt", "cosine"], default="1-sqrt")
+    p_cool.add_argument("--min-lr-ratio", type=float, default=0.08)
+    p_cool.add_argument("--batch-size", type=int, default=64)
+    p_cool.add_argument("--mask-prob", type=float, default=0.15)
+    p_cool.add_argument("--k-neg", type=int, default=4096)
+    p_cool.add_argument("--grad-clip", type=float, default=1.0)
+    p_cool.add_argument("--w-root", type=float, default=1.0)
+    p_cool.add_argument("--w-upos", type=float, default=1.0)
+    p_cool.add_argument("--w-ufeat", type=float, default=1.0)
+    p_cool.add_argument("--log-every", type=int, default=50)
+    p_cool.add_argument("--compile", action="store_true")
+    p_cool.add_argument("--inductor-cache-dir", default=None)
+    p_cool.add_argument("--device", default=None)
+
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.command == "pretrain":
+        res = run_pretrain(
+            data_dir=args.data_dir,
+            out_dir=args.out_dir,
+            labse_table_path=args.labse_table,
+            mock_labse=args.mock_labse,
+            resume_ckpt=args.resume,
+            out_ckpt=args.out_ckpt,
+            d_model=args.d_model,
+            n_layers=args.n_layers,
+            n_heads=args.n_heads,
+            d_ff=args.d_ff,
+            sem_dim=args.sem_dim,
+            sem_bottleneck=args.sem_bottleneck,
+            max_seq_len=args.max_seq_len,
+            dropout=args.dropout,
+            delta_dropout=args.delta_dropout,
+            delta_wd=args.delta_wd,
+            bundle_flatten_p=args.bundle_flatten_p,
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            warmup_steps=args.warmup_steps,
+            min_lr_ratio=args.min_lr_ratio,
+            batch_size=args.batch_size,
+            mask_prob=args.mask_prob,
+            k_neg=args.k_neg,
+            grad_clip=args.grad_clip,
+            w_root=args.w_root,
+            w_upos=args.w_upos,
+            w_ufeat=args.w_ufeat,
+            max_sents=args.max_sents,
+            max_steps=args.max_steps,
+            milestones=_parse_int_list(args.milestones),
+            log_every=args.log_every,
+            seed=args.seed,
+            compile_model=args.compile,
+            inductor_cache_dir=args.inductor_cache_dir,
+            device_str=args.device,
+        )
+    elif args.command == "cooldown":
+        res = run_cooldown(
+            from_ckpt=args.from_ckpt,
+            out_ckpt=args.out_ckpt,
+            data_dir=args.data_dir,
+            labse_table_path=args.labse_table,
+            mock_labse=args.mock_labse,
+            cooldown_sents=args.cooldown_sents,
+            cooldown_steps=args.cooldown_steps,
+            decay_style=args.decay_style,
+            min_lr_ratio=args.min_lr_ratio,
+            batch_size=args.batch_size,
+            mask_prob=args.mask_prob,
+            k_neg=args.k_neg,
+            grad_clip=args.grad_clip,
+            w_root=args.w_root,
+            w_upos=args.w_upos,
+            w_ufeat=args.w_ufeat,
+            log_every=args.log_every,
+            compile_model=args.compile,
+            inductor_cache_dir=args.inductor_cache_dir,
+            device_str=args.device,
+        )
+    else:
+        raise ValueError(f"unknown command {args.command!r}")
+
+    print(json.dumps(res, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
