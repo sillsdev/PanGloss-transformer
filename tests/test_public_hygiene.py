@@ -13,8 +13,10 @@ EXTRACTED_PATHS = (
     REPO_ROOT / "src" / "pangloss_transformer" / "models",
     REPO_ROOT / "src" / "pangloss_transformer" / "export",
     REPO_ROOT / "src" / "pangloss_transformer" / "train",
+    REPO_ROOT / "src" / "pangloss_transformer" / "semantics",
     REPO_ROOT / "tests" / "test_models_and_pgmlm1.py",
     REPO_ROOT / "tests" / "test_train_fixes.py",
+    REPO_ROOT / "tests" / "test_gloss_resolver_and_codec.py",
 )
 
 FORBIDDEN_SUBSTRINGS = (
