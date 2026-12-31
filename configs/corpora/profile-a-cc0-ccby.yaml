@@ -1,0 +1,111 @@
+# Profile A: strictly non-ShareAlike multi-domain corpus mix (CC0, CC-BY, Public Domain).
+
+profile: profile-a-cc0-ccby
+description: Strictly non-ShareAlike mix covering parliamentary, conversational, news, literary, and gold UD text.
+share_alike: false
+exclude_file: exclude-families.yaml
+
+default_languages:
+  - en
+  - de
+  - fi
+  - hu
+  - pl
+  - hr
+  - lt
+  - el
+  - es
+  - ro
+
+sources:
+  europarl-v7:
+    handler: europarl
+    source: Helsinki-NLP/europarl
+    revision: refs/heads/main
+    domain: parliamentary
+    license: CC0-1.0
+    license_note: EU public domain open reuse (CC0-equivalent)
+    share_alike: false
+    weight: 0.35
+    languages:
+      - en
+      - de
+      - fi
+      - hu
+      - pl
+      - lt
+      - el
+      - es
+      - ro
+    max_sentences_per_lang: 1000000
+
+  tatoeba-mt:
+    handler: tatoeba
+    source: Helsinki-NLP/tatoeba_mt
+    revision: refs/heads/main
+    domain: conversational
+    license: CC-BY-2.0-FR
+    share_alike: false
+    weight: 0.25
+    languages:
+      - en
+      - de
+      - fi
+      - hu
+      - pl
+      - hr
+      - lt
+      - el
+      - es
+      - ro
+    max_sentences_per_lang: 500000
+
+  global-voices:
+    handler: global_voices
+    source: Helsinki-NLP/global_voices
+    revision: refs/heads/main
+    domain: news
+    license: CC-BY-4.0
+    license_note: Source text only; exclude embedded media
+    share_alike: false
+    weight: 0.15
+    languages:
+      - en
+      - de
+      - es
+      - pl
+      - el
+      - hu
+      - ro
+    max_sentences_per_lang: 250000
+
+  project-gutenberg:
+    handler: gutenberg
+    source: gutenberg.org
+    revision: main
+    domain: literary
+    license: Public-Domain
+    license_note: US Public Domain books
+    share_alike: false
+    weight: 0.20
+    languages:
+      - en
+      - de
+      - es
+      - fi
+      - pl
+      - hu
+      - el
+    max_sentences_per_lang: 500000
+
+  ud-finnish-ftb:
+    handler: ud_conllu
+    source: UniversalDependencies/UD_Finnish-FTB
+    revision: r2.15
+    domain: gold-ud
+    license: CC-BY-4.0
+    share_alike: false
+    weight: 0.05
+    languages:
+      - fi
+    max_sentences_per_lang: 20000

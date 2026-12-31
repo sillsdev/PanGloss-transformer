@@ -32,7 +32,7 @@ jobs:
         run: |
           uv venv --python ${{ matrix.python-version }}
           uv pip install --no-deps -e .
-          uv pip install "pytest>=8.0" "ruff>=0.6" "numpy>=1.26"
+          uv pip install "pytest>=8.0" "ruff>=0.6" "numpy>=1.26" "pyyaml>=6.0"
 
       - name: Check CLI version
         run: .venv/bin/pg-transformer --version

@@ -1,0 +1,166 @@
+# Profile B: extends Profile A with optional ShareAlike (CC-BY-SA) sources.
+# Enable this profile only when downstream distribution accepts ShareAlike terms.
+
+profile: profile-b-ccbysa
+description: Optional ShareAlike extension adding Wikimedia corpora, permissive ShareAlike UD treebanks, and MorphyNet.
+extends: profile-a-cc0-ccby.yaml
+share_alike: true
+exclude_file: exclude-families.yaml
+
+default_languages:
+  - en
+  - de
+  - fi
+  - hu
+  - pl
+  - hr
+  - lt
+  - el
+  - es
+  - ro
+
+sources:
+  wikimedia-wikipedia:
+    handler: wikipedia
+    source: wikimedia/wikipedia
+    revision: "20231101"
+    domain: encyclopedic
+    license: CC-BY-SA-3.0
+    license_note: CC-BY-SA-3.0 + GFDL (modern dumps migrating to CC-BY-SA-4.0)
+    share_alike: true
+    weight: 0.35
+    languages:
+      - en
+      - de
+      - fi
+      - hu
+      - pl
+      - hr
+      - lt
+      - el
+      - es
+      - ro
+    max_sentences_per_lang: 1000000
+    options:
+      project: wikipedia
+
+  wikimedia-wikisource:
+    handler: wikipedia
+    source: wikimedia/wikisource
+    revision: "20231101"
+    domain: literary
+    license: CC-BY-SA-3.0
+    license_note: CC-BY-SA-3.0/4.0
+    share_alike: true
+    weight: 0.15
+    languages:
+      - en
+      - de
+      - es
+      - pl
+      - el
+      - hu
+      - ro
+      - fi
+    max_sentences_per_lang: 250000
+    options:
+      project: wikisource
+
+  wikimedia-wikiquote:
+    handler: wikipedia
+    source: wikimedia/wikiquote
+    revision: "20231101"
+    domain: quotes
+    license: CC-BY-SA-3.0
+    license_note: CC-BY-SA-3.0/4.0
+    share_alike: true
+    weight: 0.10
+    languages:
+      - en
+      - de
+      - fi
+      - hu
+      - pl
+      - hr
+      - lt
+      - el
+      - es
+      - ro
+    max_sentences_per_lang: 100000
+    options:
+      project: wikiquote
+
+  ud-icelandic-icepahc:
+    handler: ud_conllu
+    source: UniversalDependencies/UD_Icelandic-IcePaHC
+    revision: r2.15
+    domain: gold-ud
+    license: CC-BY-SA-4.0
+    license_note: Optional Germanic treebank (44,029 sentences)
+    share_alike: true
+    weight: 0.08
+    languages:
+      - is
+    max_sentences_per_lang: 50000
+
+  ud-finnish-tdt:
+    handler: ud_conllu
+    source: UniversalDependencies/UD_Finnish-TDT
+    revision: r2.15
+    domain: gold-ud
+    license: CC-BY-SA-4.0
+    share_alike: true
+    weight: 0.08
+    languages:
+      - fi
+    max_sentences_per_lang: 20000
+
+  ud-romanian-rrt:
+    handler: ud_conllu
+    source: UniversalDependencies/UD_Romanian-RRT
+    revision: r2.15
+    domain: gold-ud
+    license: CC-BY-SA-4.0
+    share_alike: true
+    weight: 0.07
+    languages:
+      - ro
+    max_sentences_per_lang: 10000
+
+  ud-croatian-set:
+    handler: ud_conllu
+    source: UniversalDependencies/UD_Croatian-SET
+    revision: r2.15
+    domain: gold-ud
+    license: CC-BY-SA-4.0
+    share_alike: true
+    weight: 0.07
+    languages:
+      - hr
+    max_sentences_per_lang: 10000
+
+  morphynet:
+    handler: morphynet
+    source: kbatsuren/MorphyNet
+    revision: main
+    domain: derivational-inflectional
+    license: CC-BY-SA-3.0
+    license_note: Opt-in only; filters out tur and all excluded families at load time
+    share_alike: true
+    weight: 0.10
+    opt_in: true
+    exclude_languages:
+      - tur
+      - tr
+    languages:
+      - en
+      - de
+      - fi
+      - hu
+      - pl
+      - hr
+      - lt
+      - el
+      - es
+      - ro
+    max_sentences_per_lang: 200000

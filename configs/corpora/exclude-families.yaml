@@ -1,0 +1,140 @@
+# Hard exclusion policy for universal pretraining corpora.
+# Any language, family, license, or corpus listed here is rejected by the
+# corpus registry validator and fetcher before data is downloaded or written.
+
+version: 1
+
+excluded_families:
+  bantu:
+    - swh
+    - sw
+    - zul
+    - zu
+    - xho
+    - xh
+    - kin
+    - rw
+    - lug
+    - lg
+    - nya
+    - ny
+    - sna
+    - sn
+    - lin
+    - ln
+    - sot
+    - st
+    - tsn
+    - tn
+    - tso
+    - ts
+    - run
+    - rn
+    - bem
+    - nbl
+    - nr
+    - ssw
+    - ss
+    - ven
+    - ve
+  niger-congo:
+    - yor
+    - yo
+    - ibo
+    - ig
+    - ful
+    - ff
+    - wol
+    - wo
+    - kon
+    - kg
+    - umb
+    - kmb
+  turkic:
+    - tur
+    - tr
+    - aze
+    - az
+    - uzb
+    - uz
+    - kaz
+    - kk
+    - kir
+    - ky
+    - tuk
+    - tk
+    - tat
+    - tt
+    - uig
+    - ug
+    - chv
+    - cv
+    - bak
+    - ba
+    - sah
+  dravidian:
+    - tam
+    - ta
+    - tel
+    - te
+    - kan
+    - kn
+    - mal
+    - ml
+    - tcy
+    - bra
+  austronesian:
+    - ceb
+    - ind
+    - id
+    - tgl
+    - tl
+    - msa
+    - ms
+    - jav
+    - jv
+    - sun
+    - su
+    - mlg
+    - mg
+    - mri
+    - mi
+    - smo
+    - sm
+    - ton
+    - to
+    - haw
+    - ilo
+    - hil
+    - war
+    - bcl
+    - pam
+    - pag
+
+blocked_licenses:
+  - CC-BY-NC
+  - CC-BY-NC-SA
+  - CC-BY-NC-ND
+  - CC-BY-ND
+  - research-only
+  - proprietary
+  - all-rights-reserved
+  - unknown
+
+blocked_corpus_ids:
+  - QED
+  - News-Commentary
+  - OpenSubtitles
+  - OSCAR
+  - CCMatrix
+  - FineWeb-2
+  - HuggingFaceFW/fineweb-2
+  - UD_Czech-PDT
+  - UD_Russian-SynTagRus
+  - UD_Estonian-EDT
+  - UD_Polish-PDB
+  - UD_Basque-BDT
+  - UD_Greek-GDT
+
+flagged_corpora:
+  UD_German-HDT: "Original text carries an academic-use note; verify commercial terms before enabling."
