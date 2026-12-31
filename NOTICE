@@ -17,7 +17,7 @@ resources at runtime only, subject to their respective licenses and terms:
    Usage: Optional runtime-only tokenization, lemmatization, and UD tagging
    via the `[pretrain]` extra. Not redistributed in this repository.
 
-3. LaBSE — Language-Agnostic BERT Sentence Embedding (Apache-2.0)
+3. LaBSE (Language-Agnostic BERT Sentence Embedding, Apache-2.0)
    License: Apache License 2.0
    Usage: Optional runtime-only semantic root-vector seeding via the
    `[pretrain]` extra. Not redistributed in this repository.

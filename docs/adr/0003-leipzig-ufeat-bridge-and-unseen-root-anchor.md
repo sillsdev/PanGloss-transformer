@@ -2,70 +2,67 @@
 status: proposed
 ---
 
-# 0003: Leipzig↔UFeat bridge, active-UFeat masking, and unseen-root anchoring
+# 0003: Leipzig-to-feature bridge, active-feature masking, and unseen-root anchoring
 
 ## Context
 
-Empirical audits of the 250k EN+DE pilot pretraining and fine-tuning exposed
-three transfer defects during algebraic collapse and target adaptation:
+Audits of the 250k English-and-German pilot run and its target fine-tuning curves
+turned up three transfer problems during collapse and adaptation:
 
-1. **Untrained `UFEAT_V2` row poisoning:** Features with zero pretraining occurrences
-   (`51/83` in the 250k EN+DE pilot; `~29/83` in UD-only 6-language runs) collapse
-   in `ufeat_head.weight` onto a rank-1 anti-hidden vector (`~2.9×` larger norm than
-   frequent atoms, negative bias). Copying those rows verbatim into target
-   `excl_head` / `rep_head` injects large spurious negative logits.
-2. **Hardcoded per-language mappers & portmanteau issues:** Per-language mappers fail
-   on unseen languages, syncretic `/` tags can emit contradictory atoms on the same
-   axis (e.g., `NUM_SG` + `NUM_PL`), unmapped morphs receive exact `0.0` instead of
-   small zero-mean init, and raw summation across `k = 4..6` portmanteau atoms
-   inflates `||E_morph||` and negative BCE biases.
-3. **Unseen-root drift during AdamW fine-tuning:** Registering 0-count roots into
-   trainable `E_root` and `root_bias` subjects them to constant-sign negative softmax
-   gradients. AdamW's `m_t / sqrt(v_t)` normalization amplifies those into coherent
-   full-step anti-manifold drift (`2.4×` larger L2 movement than seen roots by epoch
-   15), adding `~5.5 nats` to `unseen_root_nll`.
+1. Features with zero pretraining occurrences (`51/83` in the 250k pilot; roughly
+   `29/83` in UD-only six-language runs) collapse in `ufeat_head.weight` onto a
+   single rank-1 vector pointing away from hidden states, with norm roughly `2.9x`
+   larger than frequent features and negative bias. Copying those rows into target
+   `excl_head` or `rep_head` injects large spurious negative logits.
+2. Per-language hardcoded mappers break on unseen languages. Syncretic `/` tags can
+   emit conflicting values on the same grammatical axis (for example both `NUM_SG`
+   and `NUM_PL`), unmapped affixes start at exact `0.0` instead of small zero-mean
+   noise, and raw summation over 4 to 6 portmanteau features inflates `E_morph`
+   norms and negative BCE biases.
+3. Putting zero-count target roots into trainable `E_root` and `root_bias` exposes
+   them to constant-sign negative softmax gradients on every AdamW step. AdamW's
+   `m_t / sqrt(v_t)` normalization amplifies those into full-step drift (`2.4x`
+   larger L2 movement than seen roots by epoch 15), adding about `5.5 nats` to
+   unseen-root negative log-likelihood (`unseen_root_nll`).
 
 ## Decision
 
-Proposed default design, gated on the 1M 6-language Europarl corpus A/B test
-prior to cutover:
+Proposed default design, pending controlled A/B validation on the 1M six-language
+Europarl corpus before cutover:
 
-1. **Two-tier deterministic Leipzig↔UFeat bridge (`leipzig-uv2-v1`):**
-   - **Tier 1 (universal, any language):** NFKC normalization, GUID rejection,
-     parenthetical/semicolon handling, syncretic `/` splitting with mutually
-     exclusive axis conflict dropping, fused PNG/TAM decomposition, canonical atom
-     lookup, and slot-only tags (`SM`, `OM`, noun-class prefixes, clitics) that emit
-     `slot_class` without spurious UFeats.
-   - **Tier 2 (optional additive overlay):** language-specific non-Leipzig
-     conventions, toggleable via `lang_overlay=False` to measure zero-overlay
-     portability. Unrecognized languages run Tier 1 without raising.
-2. **Active-UFeat masking & variance-preserving composition:**
-   - Record `ufeat_counts` in pretraining checkpoints and `PGBASE1`; mask out atoms
-     with `pretrain_count < min_ufeat_count` (default `100`) during collapse.
-   - Compose active atoms with `1 / sqrt(k)` scaling (configurable `"inv_sqrt"` vs
-     `"sum"` for backwards-compatible parity tests), add tiny deterministic jitter
-     only on exact feature collisions, zero `excl_head` bias on mapped rows (matching
-     absent row `b = 0`), and initialize `k == 0` unmapped morphs with
-     `N(0, 0.02^2)`.
-3. **0-count freeze + frequency-adaptive L2 anchor (recommended over collapse-after-FT):**
-   - Freeze (`grad = 0`, `wd = 0`) all 0-count rows of `E_root`, `root_bias`, and
-     `E_morph` during fine-tuning (setting unseen `root_bias` to `median(seen)` at
-     export/eval).
-   - Apply frequency-adaptive L2 anchoring toward step-0 embeddings on seen roots
-     (`λ_root / (1 + c_r / τ)`) and on UFeat-seeded seen morphs (`λ_morph / (1 + c_m)`),
-     while leaving unmapped random-init morphs unanchored and allowing high-count
-     morphs to specialize freely.
-   - Benchmark against an explicit collapse-after-FT (`W_sem + delta_root`) arm;
-     prefer 0-count freeze + L2 anchor unless collapse-after-FT clears a meaningful
-     margin, because freeze + anchor maps trivially to pure-Rust `pg-train` without
-     carrying `LaBSE` vectors or `W_sem` through target fine-tuning.
+1. Two-tier deterministic Leipzig-to-feature bridge (`leipzig-uv2-v1`): Tier 1
+   handles any language using standard Leipzig glosses (NFKC normalization, GUID
+   rejection, parenthetical and semicolon handling, syncretic `/` splitting with
+   conflict dropping on mutually exclusive axes, fused person-number-gender and
+   tense-aspect-mood decomposition, canonical feature lookup, and slot-only tags
+   such as `SM`, `OM`, noun-class prefixes, and clitics). Tier 2 adds optional
+   language overlays for non-Leipzig inventory conventions and can be turned off
+   (`lang_overlay=False`) to verify zero-overlay transfer. Unrecognized languages
+   run Tier 1 without raising.
+2. Active-feature masking and variance-preserving composition: record
+   `ufeat_counts` in pretraining checkpoints and `PGBASE1`, and mask out features
+   with `pretrain_count < min_ufeat_count` (default `100`) during collapse. Combine
+   active features with `1 / sqrt(k)` scaling (keeping `"sum"` configurable for
+   parity tests), add tiny deterministic jitter only on exact feature collisions,
+   zero `excl_head` bias on mapped rows to match the absent row (`b = 0`), and
+   initialize unmapped (`k == 0`) affixes from `N(0, 0.02^2)`.
+3. Zero-count freeze and frequency-adaptive L2 anchor: during fine-tuning, freeze
+   (`grad = 0`, `wd = 0`) all zero-count rows of `E_root`, `root_bias`, and
+   `E_morph`, setting unseen `root_bias` to `median(seen)` at eval and export.
+   Apply a frequency-adaptive L2 penalty toward step-0 embeddings on seen roots
+   (`lambda_root / (1 + c_r / tau)`) and on feature-seeded seen affixes
+   (`lambda_morph / (1 + c_m)`), while leaving random-init unmapped affixes
+   unanchored so frequent noun classes can specialize freely. Compare this directly
+   against a collapse-after-fine-tuning arm (`W_sem + delta_root`), keeping freeze
+   plus anchor unless collapse-after-fine-tuning wins by a clear margin, because
+   freeze plus anchor translates directly to pure-Rust `pg-train` without carrying
+   LaBSE vectors or `W_sem` through target fine-tuning.
 
 ## Consequences
 
-- Eliminates untrained anti-hidden logit poisoning and 0-count root drift with zero
-  changes to `PGMLM1` v1.
-- Works out of the box on new languages using Tier 1 Leipzig glosses alone.
-- Establishes an explicit fine-tuning contract for future Rust `pg-train` parity.
-- Remains `status: proposed` until the controlled A/B test on Stage 1 confirms the
-  quantitative gates (`unseen_root_nll` drop `>= 3.0 nats` at epoch 25 with no
-  material `select_marg_nll` regression).
+Unseen roots stop drifting and untrained anti-hidden weights stop poisoning target
+affix heads, with no changes to `PGMLM1` v1. New languages get sensible starting
+affix vectors from Tier 1 Leipzig glosses alone, and future Rust `pg-train` runs
+have an exact fine-tuning contract to match. This record stays `proposed` until
+the six-language A/B run clears the gate (`unseen_root_nll` drop of at least `3.0`
+nats at epoch 25 with no material `select_marg_nll` regression).
