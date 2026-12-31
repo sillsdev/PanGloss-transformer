@@ -1,0 +1,17 @@
+[package]
+name = "pg-fast-shard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust tokenizer, spaCy MurmurHash extractor, and safetensors writer."
+
+[[bin]]
+name = "pg-fast-shard"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

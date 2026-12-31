@@ -3,8 +3,10 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+# Build / venv
 dist/
 build/
+target/
 .venv/
 
 # Test / lint caches
