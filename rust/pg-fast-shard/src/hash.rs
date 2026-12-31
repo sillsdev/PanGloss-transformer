@@ -56,12 +56,9 @@ pub fn murmurhash64a(data: &[u8], seed: u64) -> u64 {
     let len = data.len() as u64;
     let mut h = seed ^ len.wrapping_mul(M64A);
 
-    let chunks = data.chunks_exact(8);
-    let tail = chunks.remainder();
+    let (chunks, tail) = data.as_chunks::<8>();
     for chunk in chunks {
-        let mut k = u64::from_le_bytes([
-            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
-        ]);
+        let mut k = u64::from_le_bytes(*chunk);
         k = k.wrapping_mul(M64A);
         k ^= k >> M64A_R;
         k = k.wrapping_mul(M64A);
@@ -124,27 +121,49 @@ pub fn murmur3_x64_128_u64(key: u64, seed: u64) -> [u32; 4] {
     ]
 }
 
-/// Match Python's `str.isdigit()` closely for ASCII and common Unicode digits.
+// Exact non-ASCII Unicode ranges matching Python `str.isdigit()` (Nd + digit No).
+// Excludes vulgar fractions such as U+00BD that Rust `char::is_numeric()` includes.
+const UNICODE_DIGIT_RANGES: [(u32, u32); 89] = [
+    (0x00B2, 0x00B3), (0x00B9, 0x00B9), (0x0660, 0x0669), (0x06F0, 0x06F9), (0x07C0, 0x07C9),
+    (0x0966, 0x096F), (0x09E6, 0x09EF), (0x0A66, 0x0A6F), (0x0AE6, 0x0AEF), (0x0B66, 0x0B6F),
+    (0x0BE6, 0x0BEF), (0x0C66, 0x0C6F), (0x0CE6, 0x0CEF), (0x0D66, 0x0D6F), (0x0DE6, 0x0DEF),
+    (0x0E50, 0x0E59), (0x0ED0, 0x0ED9), (0x0F20, 0x0F29), (0x1040, 0x1049), (0x1090, 0x1099),
+    (0x1369, 0x1371), (0x17E0, 0x17E9), (0x1810, 0x1819), (0x1946, 0x194F), (0x19D0, 0x19DA),
+    (0x1A80, 0x1A89), (0x1A90, 0x1A99), (0x1B50, 0x1B59), (0x1BB0, 0x1BB9), (0x1C40, 0x1C49),
+    (0x1C50, 0x1C59), (0x2070, 0x2070), (0x2074, 0x2079), (0x2080, 0x2089), (0x2460, 0x2468),
+    (0x2474, 0x247C), (0x2488, 0x2490), (0x24EA, 0x24EA), (0x24F5, 0x24FD), (0x24FF, 0x24FF),
+    (0x2776, 0x277E), (0x2780, 0x2788), (0x278A, 0x2792), (0xA620, 0xA629), (0xA8D0, 0xA8D9),
+    (0xA900, 0xA909), (0xA9D0, 0xA9D9), (0xA9F0, 0xA9F9), (0xAA50, 0xAA59), (0xABF0, 0xABF9),
+    (0xFF10, 0xFF19), (0x104A0, 0x104A9), (0x10A40, 0x10A43), (0x10D30, 0x10D39),
+    (0x10D40, 0x10D49), (0x10E60, 0x10E68), (0x11052, 0x1105A), (0x11066, 0x1106F),
+    (0x110F0, 0x110F9), (0x11136, 0x1113F), (0x111D0, 0x111D9), (0x112F0, 0x112F9),
+    (0x11450, 0x11459), (0x114D0, 0x114D9), (0x11650, 0x11659), (0x116C0, 0x116C9),
+    (0x116D0, 0x116E3), (0x11730, 0x11739), (0x118E0, 0x118E9), (0x11950, 0x11959),
+    (0x11BF0, 0x11BF9), (0x11C50, 0x11C59), (0x11D50, 0x11D59), (0x11DA0, 0x11DA9),
+    (0x11F50, 0x11F59), (0x16130, 0x16139), (0x16A60, 0x16A69), (0x16AC0, 0x16AC9),
+    (0x16B50, 0x16B59), (0x16D70, 0x16D79), (0x1CCF0, 0x1CCF9), (0x1D7CE, 0x1D7FF),
+    (0x1E140, 0x1E149), (0x1E2F0, 0x1E2F9), (0x1E4F0, 0x1E4F9), (0x1E5F1, 0x1E5FA),
+    (0x1E950, 0x1E959), (0x1F100, 0x1F10A), (0x1FBF0, 0x1FBF9),
+];
+
+/// Match Python's `str.isdigit()` for ASCII and Unicode digit categories.
 #[inline]
 fn is_python_digit(c: char) -> bool {
     if c.is_ascii() {
         return c.is_ascii_digit();
     }
-    // Common Unicode decimal/superscript/subscript digits accepted by Python str.isdigit().
-    // Note: vulgar fractions like U+00BD are numeric in Rust but NOT isdigit() in Python.
     let cp = c as u32;
-    matches!(
-        cp,
-        0x00B2
-            | 0x00B3
-            | 0x00B9
-            | 0x0660..=0x0669
-            | 0x06F0..=0x06F9
-            | 0x0966..=0x096F
-            | 0x2070
-            | 0x2074..=0x2079
-            | 0x2080..=0x2089
-    )
+    UNICODE_DIGIT_RANGES
+        .binary_search_by(|&(lo, hi)| {
+            if cp < lo {
+                std::cmp::Ordering::Greater
+            } else if cp > hi {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
 }
 
 /// Compute spaCy's exact `lex_attrs.word_shape` into a reusable buffer.
@@ -338,25 +357,42 @@ impl Default for HashConfig {
 }
 
 impl HashConfig {
+    pub fn try_new(
+        seeds: [u64; NUM_COLS],
+        table_rows: [u32; NUM_COLS],
+        combined_offsets: bool,
+    ) -> Result<Self, String> {
+        let mut offsets = [0i32; NUM_COLS];
+        let mut acc = 0i32;
+        for (col, &n_rows) in table_rows.iter().enumerate() {
+            if n_rows == 0 {
+                return Err(format!("table_rows[{col}] must be positive, got 0"));
+            }
+            let n_rows_i32 = i32::try_from(n_rows).map_err(|_| {
+                format!("table_rows[{col}] ({n_rows}) exceeds i32::MAX")
+            })?;
+            if combined_offsets {
+                offsets[col] = acc;
+                acc = acc.checked_add(n_rows_i32).ok_or_else(|| {
+                    format!("cumulative table_rows exceeds i32::MAX at col {col}")
+                })?;
+            }
+        }
+        Ok(Self {
+            seeds,
+            table_rows,
+            offsets,
+            combined_offsets,
+        })
+    }
+
     pub fn new(
         seeds: [u64; NUM_COLS],
         table_rows: [u32; NUM_COLS],
         combined_offsets: bool,
     ) -> Self {
-        let mut offsets = [0i32; NUM_COLS];
-        if combined_offsets {
-            let mut acc = 0i32;
-            for col in 0..NUM_COLS {
-                offsets[col] = acc;
-                acc += table_rows[col] as i32;
-            }
-        }
-        Self {
-            seeds,
-            table_rows,
-            offsets,
-            combined_offsets,
-        }
+        Self::try_new(seeds, table_rows, combined_offsets)
+            .expect("invalid HashConfig table_rows")
     }
 }
 
@@ -464,8 +500,8 @@ pub fn hash_raw_to_buckets(
     cfg: &HashConfig,
 ) -> [i32; NUM_COLS * NUM_HASHES] {
     let mut out = [0i32; NUM_COLS * NUM_HASHES];
-    for col in 0..NUM_COLS {
-        let words = murmur3_x64_128_u64(raw[col], cfg.seeds[col]);
+    for (col, &raw_val) in raw.iter().enumerate() {
+        let words = murmur3_x64_128_u64(raw_val, cfg.seeds[col]);
         let n_rows = cfg.table_rows[col];
         let off = cfg.offsets[col];
         let base = col * NUM_HASHES;
@@ -591,5 +627,34 @@ mod tests {
         assert_eq!(ov.lookup_or_hash("X"), 101);
         assert_eq!(ov.lookup_or_hash("\t"), 99);
         assert_eq!(ov.lexeme_norm.get(&123), Some(&456));
+    }
+
+    #[test]
+    fn hash_config_rejects_zero_and_overflow() {
+        let err_zero =
+            HashConfig::try_new(DEFAULT_HASH_SEEDS, [0, 10, 10, 10, 10, 10], false).unwrap_err();
+        assert!(err_zero.contains("must be positive"));
+
+        let err_row =
+            HashConfig::try_new(DEFAULT_HASH_SEEDS, [u32::MAX, 1, 1, 1, 1, 1], false).unwrap_err();
+        assert!(err_row.contains("exceeds i32::MAX"));
+
+        let err_sum = HashConfig::try_new(
+            DEFAULT_HASH_SEEDS,
+            [i32::MAX as u32, 1, 1, 1, 1, 1],
+            true,
+        )
+        .unwrap_err();
+        assert!(err_sum.contains("cumulative table_rows exceeds i32::MAX"));
+    }
+
+    #[test]
+    fn unicode_digits_match_python_isdigit() {
+        assert_eq!(word_shape("٣٤"), "dd"); // Arabic-Indic
+        assert_eq!(word_shape("०१"), "dd"); // Devanagari
+        assert_eq!(word_shape("０９"), "dd"); // Fullwidth
+        assert_eq!(word_shape("②"), "d"); // Circled digit (Python str.isdigit() == True)
+        assert_eq!(word_shape("²³"), "dd"); // Superscript digits
+        assert_eq!(word_shape("½"), "½"); // Vulgar fraction (Python str.isdigit() == False)
     }
 }

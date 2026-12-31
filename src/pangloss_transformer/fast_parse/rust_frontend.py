@@ -16,6 +16,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -60,6 +61,10 @@ except ImportError:  # pragma: no cover - exercised in core CI without safetenso
     _HAS_SAFETENSORS_PKG = False
 
 
+def _is_int_not_bool(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def read_safetensors_pure(
     path: str | Path,
     *,
@@ -97,12 +102,14 @@ def read_safetensors_pure(
         offsets = entry.get("data_offsets")
         if dtype_code not in _ST_DTYPE_TO_NP:
             raise ValueError(f"unsupported safetensors dtype {dtype_code!r} for {name!r}")
-        if not isinstance(shape, list) or not all(isinstance(d, int) and d >= 0 for d in shape):
+        if not isinstance(shape, list) or not all(
+            _is_int_not_bool(d) and d >= 0 for d in shape
+        ):
             raise ValueError(f"invalid shape {shape!r} for {name!r}")
         if (
             not isinstance(offsets, list)
             or len(offsets) != 2
-            or not all(isinstance(o, int) and o >= 0 for o in offsets)
+            or not all(_is_int_not_bool(o) and o >= 0 for o in offsets)
         ):
             raise ValueError(f"invalid data_offsets {offsets!r} for {name!r}")
         start, end = offsets
@@ -161,6 +168,9 @@ def write_safetensors_pure(
     chunks: list[bytes] = []
     offset = 0
     for name, arr in tensors.items():
+        name_str = str(name)
+        if name_str == "__metadata__":
+            raise ValueError("tensor name '__metadata__' is reserved by the safetensors format")
         contig = np.ascontiguousarray(arr)
         dt_key = (
             contig.dtype.newbyteorder("<").str
@@ -172,7 +182,7 @@ def write_safetensors_pure(
         st_dtype = _NP_DTYPE_TO_ST[dt_key]
         raw_bytes = contig.astype(contig.dtype.newbyteorder("<"), copy=False).tobytes()
         end = offset + len(raw_bytes)
-        header[str(name)] = {
+        header[name_str] = {
             "dtype": st_dtype,
             "shape": [int(d) for d in contig.shape],
             "data_offsets": [offset, end],
@@ -209,11 +219,15 @@ def find_pg_fast_shard(binary_path: str | Path | None = None) -> Path | None:
     if which:
         return Path(which)
 
+    exe_names = ("pg-fast-shard.exe", "pg-fast-shard") if sys.platform == "win32" else (
+        "pg-fast-shard",
+    )
     repo_root = Path(__file__).resolve().parents[3]
     for profile in ("release", "debug"):
-        cand = repo_root / "rust" / "pg-fast-shard" / "target" / profile / "pg-fast-shard"
-        if cand.is_file() and os.access(cand, os.X_OK):
-            return cand
+        for exe_name in exe_names:
+            cand = repo_root / "rust" / "pg-fast-shard" / "target" / profile / exe_name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return cand
     return None
 
 
@@ -311,8 +325,15 @@ def hash_tokens_rust(
             formatted: list[str] = []
             for item in lines:
                 if isinstance(item, str):
+                    if "\n" in item or "\r" in item:
+                        raise ValueError("pretokenized lines must not contain CR/LF characters")
                     formatted.append(item)
                 else:
+                    for tok in item:
+                        if any(ch in tok for ch in ("\t", "\n", "\r")):
+                            raise ValueError(
+                                f"pretokenized token contains forbidden delimiter char: {tok!r}"
+                            )
                     formatted.append("\t".join(item))
                     sep_flag = "\\t"
             in_path.write_text("\n".join(formatted) + ("\n" if formatted else ""), encoding="utf-8")
@@ -356,7 +377,14 @@ def hash_tokens_rust(
             export_feature_overrides(ov_path, symbol_ids=symbol_ids, lexeme_norm=lexeme_norm)
             cmd.extend(["--overrides", str(ov_path)])
 
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
         if proc.returncode != 0:
             raise RuntimeError(
                 f"pg-fast-shard failed (exit {proc.returncode}): {proc.stderr.strip()}"

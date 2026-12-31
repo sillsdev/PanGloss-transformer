@@ -11,8 +11,9 @@ use std::time::Instant;
 use pg_fast_shard::hash::{
     FeatureOverrides, HashConfig, DEFAULT_HASH_SEEDS, DEFAULT_TABLE_ROWS, NUM_COLS,
 };
+use pg_fast_shard::safetensors::push_json_str;
 use pg_fast_shard::tokenize::Lang;
-use pg_fast_shard::{process_lines, PackedBatch, ShardOptions};
+use pg_fast_shard::{try_process_lines, PackedBatch, ShardOptions};
 
 fn print_usage() {
     eprintln!(
@@ -148,6 +149,7 @@ fn cmd_hash_tokens(args: &[String]) -> Result<(), String> {
         None => None,
     };
 
+    let hash_cfg = HashConfig::try_new(seeds, table_rows, combined_offsets)?;
     let content = read_input(&input).map_err(|e| format!("read input: {e}"))?;
     let opts = ShardOptions {
         lang: Lang::parse(&lang_code),
@@ -158,20 +160,18 @@ fn cmd_hash_tokens(args: &[String]) -> Result<(), String> {
         max_tokens,
         keep_empty,
         include_raw,
-        hash_cfg: HashConfig::new(seeds, table_rows, combined_offsets),
+        hash_cfg,
     };
 
-    let batch = process_lines(content.lines(), &opts, overrides.as_ref());
+    let batch = try_process_lines(content.lines(), &opts, overrides.as_ref())?;
     batch
         .write_safetensors(&output, &lang_code, combined_offsets)
         .map_err(|e| format!("write safetensors: {e}"))?;
+    let mut out_json = String::new();
+    push_json_str(&mut out_json, &output.display().to_string());
     println!(
-        "{{\"sents_in\":{},\"sents_kept\":{},\"deduped\":{},\"tokens\":{},\"output\":\"{}\"}}",
-        batch.n_sents_in,
-        batch.n_sents_kept,
-        batch.n_deduped,
-        batch.n_tokens,
-        output.display()
+        "{{\"sents_in\":{},\"sents_kept\":{},\"deduped\":{},\"tokens\":{},\"output\":{out_json}}}",
+        batch.n_sents_in, batch.n_sents_kept, batch.n_deduped, batch.n_tokens,
     );
     Ok(())
 }
@@ -180,36 +180,42 @@ fn run_parallel_bench(
     lines: &[&str],
     opts: &ShardOptions,
     threads: usize,
-) -> (usize, usize, usize, usize, Option<PackedBatch>) {
+) -> Result<(usize, usize, usize, usize, Option<PackedBatch>), String> {
     if threads <= 1 || lines.len() < 1024 {
-        let b = process_lines(lines.iter().copied(), opts, None);
-        return (
+        let b = try_process_lines(lines.iter().copied(), opts, None)?;
+        return Ok((
             b.n_sents_in,
             b.n_sents_kept,
             b.n_deduped,
             b.n_tokens,
             Some(b),
-        );
+        ));
     }
     let chunk_size = lines.len().div_ceil(threads);
     let mut s_in = 0usize;
     let mut s_kept = 0usize;
     let mut deduped = 0usize;
     let mut tokens = 0usize;
-    std::thread::scope(|scope| {
+    let results: Vec<Result<PackedBatch, String>> = std::thread::scope(|scope| {
         let handles: Vec<_> = lines
             .chunks(chunk_size)
-            .map(|chunk| scope.spawn(move || process_lines(chunk.iter().copied(), opts, None)))
+            .map(|chunk| {
+                scope.spawn(move || try_process_lines(chunk.iter().copied(), opts, None))
+            })
             .collect();
-        for h in handles {
-            let b = h.join().expect("worker thread panicked");
-            s_in += b.n_sents_in;
-            s_kept += b.n_sents_kept;
-            deduped += b.n_deduped;
-            tokens += b.n_tokens;
-        }
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("worker thread panicked"))
+            .collect()
     });
-    (s_in, s_kept, deduped, tokens, None)
+    for res in results {
+        let b = res?;
+        s_in += b.n_sents_in;
+        s_kept += b.n_sents_kept;
+        deduped += b.n_deduped;
+        tokens += b.n_tokens;
+    }
+    Ok((s_in, s_kept, deduped, tokens, None))
 }
 
 fn cmd_bench(args: &[String]) -> Result<(), String> {
@@ -253,7 +259,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     }
 
     let input = input.ok_or("missing --input")?;
-    let threads = threads.max(1).min(2);
+    let threads = threads.clamp(1, 2);
     let repeat = repeat.max(1);
     let content = std::fs::read_to_string(&input).map_err(|e| format!("read input: {e}"))?;
     let is_conllu = match format.as_str() {
@@ -285,12 +291,12 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         max_tokens: 0,
         keep_empty: false,
         include_raw: false,
-        hash_cfg: HashConfig::new(DEFAULT_HASH_SEEDS, DEFAULT_TABLE_ROWS, true),
+        hash_cfg: HashConfig::try_new(DEFAULT_HASH_SEEDS, DEFAULT_TABLE_ROWS, true)?,
     };
 
     let t0 = Instant::now();
     let (s_in, s_kept, deduped, tokens, maybe_batch) =
-        run_parallel_bench(&all_lines, &opts, threads);
+        run_parallel_bench(&all_lines, &opts, threads)?;
     let parse_secs = t0.elapsed().as_secs_f64();
 
     let mut write_secs = 0.0f64;
@@ -300,7 +306,7 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
             b.write_safetensors(out_path, &lang_code, true)
                 .map_err(|e| format!("write safetensors: {e}"))?;
         } else {
-            let b = process_lines(all_lines.iter().copied(), &opts, None);
+            let b = try_process_lines(all_lines.iter().copied(), &opts, None)?;
             b.write_safetensors(out_path, &lang_code, true)
                 .map_err(|e| format!("write safetensors: {e}"))?;
         }
@@ -333,8 +339,10 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
         0.0
     };
 
+    let mut lang_json = String::new();
+    push_json_str(&mut lang_json, &lang_code);
     println!(
-        "{{\"lang\":\"{lang_code}\",\"threads\":{threads},\"dedup\":{dedup},\
+        "{{\"lang\":{lang_json},\"threads\":{threads},\"dedup\":{dedup},\
          \"sents_in\":{s_in},\"sents_kept\":{s_kept},\"deduped\":{deduped},\
          \"tokens\":{tokens},\"bytes\":{total_bytes},\
          \"parse_secs\":{parse_secs:.4},\"write_secs\":{write_secs:.4},\

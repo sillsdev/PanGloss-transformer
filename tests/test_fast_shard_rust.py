@@ -88,6 +88,33 @@ def test_pure_safetensors_rejects_corrupt_files(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="byte length mismatch"):
         read_safetensors_pure(bad_off)
 
+    bad_bool = tmp_path / "bad_bool.safetensors"
+    hdr_b = b'{"x":{"dtype":"I32","shape":[true],"data_offsets":[0,4]}}'
+    bad_bool.write_bytes(struct.pack("<Q", len(hdr_b)) + hdr_b + b"\x00" * 4)
+    with pytest.raises(ValueError, match="invalid shape"):
+        read_safetensors_pure(bad_bool)
+
+    bad_bool_off = tmp_path / "bad_bool_off.safetensors"
+    hdr_bo = b'{"x":{"dtype":"I32","shape":[1],"data_offsets":[false,4]}}'
+    bad_bool_off.write_bytes(struct.pack("<Q", len(hdr_bo)) + hdr_bo + b"\x00" * 4)
+    with pytest.raises(ValueError, match="invalid data_offsets"):
+        read_safetensors_pure(bad_bool_off)
+
+    with pytest.raises(ValueError, match="reserved"):
+        write_safetensors_pure(
+            tmp_path / "reserved.safetensors",
+            {"__metadata__": np.array([1], dtype=np.int32)},
+        )
+
+
+def test_pretokenized_delimiter_validation(tmp_path: Path) -> None:
+    fake_exe = tmp_path / "fake_pg_fast_shard"
+    fake_exe.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_exe.chmod(0o755)
+    for bad in ("a\tb", "a\nb", "a\rb"):
+        with pytest.raises(ValueError, match="forbidden delimiter"):
+            hash_tokens_rust([[bad]], pretokenized=True, binary_path=fake_exe)
+
 
 def test_export_overrides_and_missing_binary(tmp_path: Path) -> None:
     ov_path = tmp_path / "ov.tsv"
@@ -232,3 +259,25 @@ def test_rust_overrides_and_dedup() -> None:
     assert len(decoded) == 2
     assert decoded[0] == ["The", "European", "Parliament", "met", "yesterday", "."]
     assert decoded[1] == ["We", "do", "n't", "agree", "with", "this", "proposal", "!"]
+
+    # Zero-token batch with include_raw=True must still contain feat_raw with shape [0, 6].
+    empty_batch = hash_tokens_rust(
+        ["", "   "],
+        lang="en",
+        include_raw=True,
+        drop_empty=True,
+        binary_path=exe,
+        use_safetensors_pkg=False,
+    )
+    assert empty_batch["feat_ids"].shape == (0, 6, 4)
+    assert empty_batch["feat_raw"].shape == (0, 6)
+    assert empty_batch["feat_raw"].dtype == np.uint64
+
+    # Invalid --rows (zero) must return a clean non-zero error instead of panicking.
+    with pytest.raises(RuntimeError, match="must be positive"):
+        hash_tokens_rust(
+            [["hi"]],
+            pretokenized=True,
+            table_rows=(0, 10, 10, 10, 10, 10),
+            binary_path=exe,
+        )

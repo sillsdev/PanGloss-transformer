@@ -18,7 +18,7 @@ pub struct TensorView<'a> {
 
 impl<'a> TensorView<'a> {
     pub fn i32_slice(name: &'a str, shape: Vec<usize>, values: &'a [i32]) -> Self {
-        let byte_len = values.len() * std::mem::size_of::<i32>();
+        let byte_len = std::mem::size_of_val(values);
         // SAFETY: `i32` is plain old data; on little-endian hosts this is zero-copy.
         #[cfg(target_endian = "little")]
         let data = unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, byte_len) };
@@ -33,7 +33,8 @@ impl<'a> TensorView<'a> {
     }
 
     pub fn u64_slice(name: &'a str, shape: Vec<usize>, values: &'a [u64]) -> Self {
-        let byte_len = values.len() * std::mem::size_of::<u64>();
+        let byte_len = std::mem::size_of_val(values);
+        // SAFETY: `u64` is plain old data; on little-endian hosts this is zero-copy.
         #[cfg(target_endian = "little")]
         let data = unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, byte_len) };
         #[cfg(not(target_endian = "little"))]
@@ -56,7 +57,7 @@ impl<'a> TensorView<'a> {
     }
 }
 
-fn push_json_str(out: &mut String, s: &str) {
+pub fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -77,8 +78,11 @@ fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
-/// Build the 8-byte-aligned JSON header string and validate data lengths.
-pub fn build_header(tensors: &[TensorView<'_>], metadata: &[(&str, &str)]) -> String {
+/// Build the 8-byte-aligned JSON header string, checking offset arithmetic for overflow.
+pub fn try_build_header(
+    tensors: &[TensorView<'_>],
+    metadata: &[(&str, &str)],
+) -> io::Result<String> {
     let mut header = String::with_capacity(256);
     header.push('{');
     let mut first = true;
@@ -114,7 +118,12 @@ pub fn build_header(tensors: &[TensorView<'_>], metadata: &[(&str, &str)]) -> St
             use std::fmt::Write as _;
             let _ = write!(header, "{dim}");
         }
-        let end = offset + t.data.len();
+        let end = offset.checked_add(t.data.len()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("safetensors payload offset overflow at tensor {:?}", t.name),
+            )
+        })?;
         use std::fmt::Write as _;
         let _ = write!(header, "],\"data_offsets\":[{offset},{end}]}}");
         offset = end;
@@ -126,7 +135,12 @@ pub fn build_header(tensors: &[TensorView<'_>], metadata: &[(&str, &str)]) -> St
     for _ in 0..pad {
         header.push(' ');
     }
-    header
+    Ok(header)
+}
+
+/// Build the 8-byte-aligned JSON header string and validate data lengths.
+pub fn build_header(tensors: &[TensorView<'_>], metadata: &[(&str, &str)]) -> String {
+    try_build_header(tensors, metadata).expect("safetensors header overflow")
 }
 
 /// Write tensors and optional string metadata to any `Write` sink in `.safetensors` format.
@@ -135,7 +149,7 @@ pub fn write_safetensors<W: Write>(
     tensors: &[TensorView<'_>],
     metadata: &[(&str, &str)],
 ) -> io::Result<()> {
-    let header = build_header(tensors, metadata);
+    let header = try_build_header(tensors, metadata)?;
     let header_len = header.len() as u64;
     writer.write_all(&header_len.to_le_bytes())?;
     writer.write_all(header.as_bytes())?;

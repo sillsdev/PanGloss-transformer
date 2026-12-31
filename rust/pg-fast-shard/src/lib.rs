@@ -50,6 +50,7 @@ pub struct PackedBatch {
     pub n_sents_kept: usize,
     pub n_deduped: usize,
     pub n_tokens: usize,
+    pub include_raw: bool,
     pub feat_ids: Vec<i32>,     // [n_tokens, 6, 4]
     pub feat_raw: Vec<u64>,     // [n_tokens, 6] (empty unless include_raw)
     pub sent_offsets: Vec<i32>, // [n_sents_kept + 1]
@@ -69,6 +70,7 @@ impl PackedBatch {
             n_sents_kept: 0,
             n_deduped: 0,
             n_tokens: 0,
+            include_raw,
             feat_ids: Vec::with_capacity(est_tokens * NUM_COLS * NUM_HASHES),
             feat_raw: if include_raw {
                 Vec::with_capacity(est_tokens * NUM_COLS)
@@ -96,7 +98,7 @@ impl PackedBatch {
             vec![n_tok, NUM_COLS, NUM_HASHES],
             &self.feat_ids,
         ));
-        if !self.feat_raw.is_empty() {
+        if self.include_raw || !self.feat_raw.is_empty() {
             tensors.push(TensorView::u64_slice(
                 "feat_raw",
                 vec![n_tok, NUM_COLS],
@@ -129,12 +131,12 @@ impl PackedBatch {
     }
 }
 
-/// Process an iterator of UTF-8 sentence lines into a `PackedBatch`.
-pub fn process_lines<'a, I>(
+/// Process an iterator of UTF-8 sentence lines into a `PackedBatch`, checking `i32` bounds.
+pub fn try_process_lines<'a, I>(
     lines: I,
     opts: &ShardOptions,
     overrides: Option<&FeatureOverrides>,
-) -> PackedBatch
+) -> Result<PackedBatch, String>
 where
     I: IntoIterator<Item = &'a str>,
 {
@@ -177,7 +179,21 @@ where
             continue;
         }
 
+        let next_tokens = batch
+            .n_tokens
+            .checked_add(n_tok)
+            .ok_or_else(|| "token count overflow".to_string())?;
+        let next_tokens_i32 =
+            i32::try_from(next_tokens).map_err(|_| "token count exceeds i32::MAX".to_string())?;
+
         for sp in &spans {
+            let next_bytes = batch
+                .tok_bytes
+                .len()
+                .checked_add(sp.text.len())
+                .ok_or_else(|| "tok_bytes length overflow".to_string())?;
+            let next_bytes_i32 = i32::try_from(next_bytes)
+                .map_err(|_| "tok_bytes length exceeds i32::MAX".to_string())?;
             let raw = extract_token_raw_features(sp.text, sp.ws_after, overrides, &mut scratch);
             if opts.include_raw {
                 batch.feat_raw.extend_from_slice(&raw);
@@ -186,15 +202,27 @@ where
             batch.feat_ids.extend_from_slice(&buckets);
             batch.ws_after.push(if sp.ws_after { 1 } else { 0 });
             batch.tok_bytes.extend_from_slice(sp.text.as_bytes());
-            batch.tok_offsets.push(batch.tok_bytes.len() as i32);
+            batch.tok_offsets.push(next_bytes_i32);
         }
 
-        batch.n_tokens += n_tok;
+        batch.n_tokens = next_tokens;
         batch.n_sents_kept += 1;
-        batch.sent_offsets.push(batch.n_tokens as i32);
+        batch.sent_offsets.push(next_tokens_i32);
     }
 
-    batch
+    Ok(batch)
+}
+
+/// Process an iterator of UTF-8 sentence lines into a `PackedBatch`.
+pub fn process_lines<'a, I>(
+    lines: I,
+    opts: &ShardOptions,
+    overrides: Option<&FeatureOverrides>,
+) -> PackedBatch
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    try_process_lines(lines, opts, overrides).expect("process_lines failed")
 }
 
 #[cfg(test)]
@@ -225,5 +253,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s0, "The");
+    }
+
+    #[test]
+    fn zero_token_batch_still_emits_feat_raw_when_requested() {
+        let opts = ShardOptions {
+            lang: Lang::En,
+            include_raw: true,
+            keep_empty: false,
+            ..Default::default()
+        };
+        let batch = try_process_lines(["", "   "], &opts, None).unwrap();
+        assert_eq!(batch.n_tokens, 0);
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("pg_fast_shard_empty_{}.safetensors", std::process::id()));
+        batch.write_safetensors(&path, "en", false).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        let hlen = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        let hdr = std::str::from_utf8(&bytes[8..8 + hlen]).unwrap();
+        assert!(hdr.contains("\"feat_raw\":{\"dtype\":\"U64\",\"shape\":[0,6]"));
+        assert!(hdr.contains("\"feat_ids\":{\"dtype\":\"I32\",\"shape\":[0,6,4]"));
     }
 }
