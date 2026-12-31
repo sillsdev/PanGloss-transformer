@@ -12,6 +12,9 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from pangloss_transformer.fast_parse.pipeline import (  # noqa: E402
+    build_uv2_shards,
+)
 from pangloss_transformer.fast_parse.rust_frontend import write_safetensors_pure  # noqa: E402
 from pangloss_transformer.models.universal_enhancer import (  # noqa: E402
     UniversalEnhancerConfig,
@@ -34,6 +37,8 @@ from pangloss_transformer.train.finetune import (  # noqa: E402
     run_finetune,
 )
 from pangloss_transformer.train.pretrain import (  # noqa: E402
+    _list_shard_paths,
+    _load_root_vocab,
     _save_pretrain_checkpoint,
     compute_shard_ufeat_counts,
     load_universal_checkpoint,
@@ -305,7 +310,7 @@ def test_pretrain_cooldown_finetune_propagates_ufeat_counts(tmp_path: Path) -> N
         },
     )
     (shard_dir / "manifest.json").write_text(
-        json.dumps({"shards": [{"file": "shard_0000.safetensors"}]}),
+        json.dumps({"shards": [{"filename": "shard_0000.safetensors"}]}),
         encoding="utf-8",
     )
 
@@ -403,3 +408,168 @@ def test_wsd_branch_cooldown_and_root_anchor_weights() -> None:
     med = calibrate_unseen_root_bias(holder, unseen_m, seen_m)
     assert med == pytest.approx(3.0)
     assert holder.root_bias[6].item() == pytest.approx(3.0)
+
+
+def test_list_shard_paths_manifest_keys_and_empty_shards_guard(tmp_path: Path) -> None:
+    d_ok = tmp_path / "ok"
+    d_ok.mkdir()
+    (d_ok / "manifest.json").write_text(
+        json.dumps({"shards": [{"filename": "shard_0000.safetensors"}]}),
+        encoding="utf-8",
+    )
+    assert _list_shard_paths(d_ok) == [d_ok / "shard_0000.safetensors"]
+
+    d_bad = tmp_path / "bad"
+    d_bad.mkdir()
+    (d_bad / "manifest.json").write_text(
+        json.dumps({"shards": [{"index": 0}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(KeyError, match="filename"):
+        _list_shard_paths(d_bad)
+
+    # All-empty shards raise ValueError instead of looping forever
+    d_empty = tmp_path / "empty"
+    d_empty.mkdir()
+    vocab_tokens = list(SPECIAL_TOKS) + ["alpha", "beta"]
+    (d_empty / "root_vocab.json").write_text(
+        json.dumps(
+            {
+                "vocab_size": len(vocab_tokens),
+                "special_tokens": list(SPECIAL_TOKS),
+                "token_to_id": {t: i for i, t in enumerate(vocab_tokens)},
+                "freqs": [0] * len(SPECIAL_TOKS) + [1, 1],
+            }
+        ),
+        encoding="utf-8",
+    )
+    write_safetensors_pure(
+        d_empty / "shard_0000.safetensors",
+        {
+            "sent_offsets": np.zeros(1, dtype=np.int64),
+            "root_ids": np.empty(0, dtype=np.int32),
+            "upos_ids": np.empty(0, dtype=np.int32),
+            "ufeat_ids": np.empty(0, dtype=np.uint8),
+            "ufeat_offsets": np.zeros(1, dtype=np.int64),
+            "lang_ids": np.empty(0, dtype=np.int32),
+        },
+    )
+    (d_empty / "manifest.json").write_text(
+        json.dumps({"shards": [{"filename": "shard_0000.safetensors"}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="All shards contain 0 sentences"):
+        run_pretrain(
+            data_dir=d_empty,
+            out_dir=tmp_path / "empty_out",
+            mock_labse=True,
+            d_model=32,
+            n_layers=2,
+            n_heads=4,
+            d_ff=64,
+            sem_dim=16,
+            sem_bottleneck=8,
+            batch_size=2,
+            k_neg=2,
+            warmup_steps=1,
+            max_steps=2,
+            milestones=[],
+            log_every=0,
+            device_str="cpu",
+        )
+
+
+def test_fast_shard_root_vocab_freqs_roundtrip_and_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    en_txt = tmp_path / "en.txt"
+    en_txt.write_text("run run walk\nrun dog\n", encoding="utf-8")
+
+    def _mock_annotator(
+        _lang: str, sents: list[list[str]]
+    ) -> list[dict[str, list[str]]]:
+        return [
+            {
+                "upos": ["VERB"] * len(toks),
+                "morph": [""] * len(toks),
+                "lemma": list(toks),
+            }
+            for toks in sents
+        ]
+
+    out_dir = tmp_path / "fast_shards"
+    build_uv2_shards(
+        inputs={"en": str(en_txt)},
+        out_dir=out_dir,
+        n_shards=1,
+        alpha=0.5,
+        seed=42,
+        min_root_freq=1,
+        license="CC0-1.0",
+        use_rust=False,
+        annotator=_mock_annotator,
+    )
+    rv = _load_root_vocab(out_dir)
+    assert rv["freqs"][: len(SPECIAL_TOKS)] == [0] * len(SPECIAL_TOKS)
+    t2i = rv["token_to_id"]
+    assert rv["freqs"][t2i["run"]] == 3
+    assert rv["freqs"][t2i["walk"]] == 1
+    assert rv["freqs"][t2i["dog"]] == 1
+
+    # Also verify pretrain reads fast-shard manifest ("filename") cleanly
+    pre_res = run_pretrain(
+        data_dir=out_dir,
+        out_dir=tmp_path / "fast_ckpt",
+        mock_labse=True,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        batch_size=2,
+        k_neg=2,
+        warmup_steps=1,
+        max_steps=1,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert pre_res["steps_run"] == 1
+
+    # Legacy root_vocab.json without 'freqs' logs a warning and falls back
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    (legacy_dir / "root_vocab.json").write_text(
+        json.dumps({"token_to_id": {t: i for i, t in enumerate(SPECIAL_TOKS)}}),
+        encoding="utf-8",
+    )
+    with caplog.at_level("WARNING", logger="pangloss_transformer.train.pretrain"):
+        legacy_rv = _load_root_vocab(legacy_dir)
+    assert legacy_rv["vocab_size"] == len(SPECIAL_TOKS)
+    assert legacy_rv["freqs"] == [1] * len(SPECIAL_TOKS)
+    assert any("lacks 'freqs'" in rec.message for rec in caplog.records)
+
+
+def test_run_finetune_validates_ufeat_counts_shape() -> None:
+    bundle, _ = _build_synthetic_bundle()
+    with pytest.raises(ValueError, match="1D with length"):
+        run_finetune(
+            lang="swh",
+            data_bundle=bundle,
+            arm="scratch",
+            epochs=1,
+            batch_size=2,
+            ufeat_counts=np.zeros((2, UFEAT_V2_DIM), dtype=np.int64),
+            device_str="cpu",
+        )
+    with pytest.raises(ValueError, match="1D with length"):
+        run_finetune(
+            lang="swh",
+            data_bundle=bundle,
+            arm="scratch",
+            epochs=1,
+            batch_size=2,
+            ufeat_counts=np.zeros((UFEAT_V2_DIM - 1,), dtype=np.int64),
+            device_str="cpu",
+        )

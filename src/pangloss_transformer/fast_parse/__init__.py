@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import importlib
+from typing import Any
+
 from pangloss_transformer.fast_parse.pipeline import (
     DEFAULT_EXCLUDE_FILE,
     DEFAULT_SPACY_MODELS,
@@ -19,6 +22,7 @@ from pangloss_transformer.fast_parse.pipeline import (
     build_root_vocab,
     build_upos_lookup,
     build_uv2_shards,
+    compute_root_freqs,
     compute_temperature_probs,
     interleave_language_sentences,
     resolve_default_exclude_policy,
@@ -34,24 +38,36 @@ from pangloss_transformer.fast_parse.rust_frontend import (
     split_batch_by_sentence,
     write_safetensors_pure,
 )
-from pangloss_transformer.fast_parse.spacy_exact_gpu import (
-    DEFAULT_HASH_COLUMNS,
-    DEFAULT_HASH_SEEDS,
-    DEFAULT_LAYERNORM_EPS,
-    DEFAULT_MAXOUT_PIECES,
-    DEFAULT_TABLE_ROWS,
-    DEFAULT_WIDTH,
-    DEFAULT_WINDOW_SIZE,
-    FastSpacyExactGPU,
-    SpacySmWeights,
-    apply_edit_tree,
-    extract_spacy_sm_weights,
-    extract_token_features,
-    hash_features_to_indices,
-    murmur3_x64_128_u64,
-    murmurhash64a,
-    word_shape,
+
+# Lazy exports for spacy_exact_gpu so importing fast_parse.pipeline never eagerly imports torch.
+_LAZY_SPACY_EXPORTS = frozenset(
+    {
+        "DEFAULT_HASH_COLUMNS",
+        "DEFAULT_HASH_SEEDS",
+        "DEFAULT_LAYERNORM_EPS",
+        "DEFAULT_MAXOUT_PIECES",
+        "DEFAULT_TABLE_ROWS",
+        "DEFAULT_WIDTH",
+        "DEFAULT_WINDOW_SIZE",
+        "FastSpacyExactGPU",
+        "SpacySmWeights",
+        "apply_edit_tree",
+        "extract_spacy_sm_weights",
+        "extract_token_features",
+        "hash_features_to_indices",
+        "murmur3_x64_128_u64",
+        "murmurhash64a",
+        "word_shape",
+    }
 )
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_SPACY_EXPORTS:
+        mod = importlib.import_module("pangloss_transformer.fast_parse.spacy_exact_gpu")
+        return getattr(mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 __all__ = [
     "DEFAULT_EXCLUDE_FILE",
@@ -80,6 +96,7 @@ __all__ = [
     "build_root_vocab",
     "build_upos_lookup",
     "build_uv2_shards",
+    "compute_root_freqs",
     "compute_temperature_probs",
     "decode_token_strings",
     "export_feature_overrides",

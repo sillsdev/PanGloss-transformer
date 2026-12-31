@@ -24,7 +24,7 @@ from typing import Any
 
 import numpy as np
 
-from pangloss_transformer.fast_parse.spacy_exact_gpu import (
+from pangloss_transformer.fast_parse._constants import (
     DEFAULT_HASH_SEEDS,
     DEFAULT_TABLE_ROWS,
 )

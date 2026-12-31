@@ -141,12 +141,12 @@ def _tiny_corpus_and_vocab() -> tuple[list[list[_Event]], MorphVocab, dict]:
             "m:pst": ("TENSE_PST",),
             "m:pl": ("NUM_PL",),
             "m:sg": ("NUM_SG",),
-            "m:rep": ("DERIV_NOM",),
+            "m:rep": ("DERIV_NMLZ",),
             # m:unmapped intentionally omitted to test unmapped initialization
         },
         "slot_map": {
-            "SUBJ|pre": "SUBJ_AGR",
-            "TAM|pre": "TENSE_ASP_MOOD",
+            "SUBJ|pre": "AGR_SUBJ",
+            "TAM|pre": "TAM",
             "NUM|suf": "NUM_GEN",
             "CL|pre": "NUM_GEN",
         },

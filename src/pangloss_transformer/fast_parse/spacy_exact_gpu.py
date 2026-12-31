@@ -18,9 +18,12 @@ from typing import Any
 
 import numpy as np
 
-DEFAULT_HASH_COLUMNS: tuple[str, ...] = ("NORM", "PREFIX", "SUFFIX", "SHAPE", "SPACY", "IS_SPACE")
-DEFAULT_HASH_SEEDS: tuple[int, ...] = (8, 9, 10, 11, 12, 13)
-DEFAULT_TABLE_ROWS: tuple[int, ...] = (5000, 1000, 2500, 2500, 50, 50)
+from pangloss_transformer.fast_parse._constants import (
+    DEFAULT_HASH_COLUMNS,
+    DEFAULT_HASH_SEEDS,
+    DEFAULT_TABLE_ROWS,
+)
+
 DEFAULT_WIDTH: int = 96
 DEFAULT_MAXOUT_PIECES: int = 3
 DEFAULT_WINDOW_SIZE: int = 1

@@ -50,7 +50,7 @@ from ..models.vocab import (
     pack_readings,
 )
 from ..schema.leipzig_uv2 import LEIPZIG_BRIDGE_VERSION, map_pangloss_to_uv2_leipzig
-from ..schema.pangloss_u_v2 import PanGlossUV2Inventory, map_pangloss_to_uv2
+from ..schema.pangloss_u_v2 import UFEAT_V2_DIM, PanGlossUV2Inventory, map_pangloss_to_uv2
 
 logger = logging.getLogger(__name__)
 
@@ -1279,12 +1279,19 @@ def run_finetune(
 
     active_count: int | None = None
     if eff_ufeat_counts is not None:
-        seq = (
-            eff_ufeat_counts.tolist()
-            if hasattr(eff_ufeat_counts, "tolist")
-            else list(eff_ufeat_counts)
+        expected_n_ufeat = umodel.cfg.n_ufeat if umodel is not None else UFEAT_V2_DIM
+        raw_counts = (
+            eff_ufeat_counts.detach().cpu().numpy()
+            if isinstance(eff_ufeat_counts, torch.Tensor)
+            else eff_ufeat_counts
         )
-        active_count = int(sum(1 for c in seq if c >= min_ufeat_count))
+        counts_arr = np.asarray(raw_counts, dtype=np.int64)
+        if counts_arr.ndim != 1 or counts_arr.size != expected_n_ufeat:
+            raise ValueError(
+                f"ufeat_counts must be 1D with length {expected_n_ufeat}, "
+                f"got shape {counts_arr.shape}"
+            )
+        active_count = int(np.sum(counts_arr >= int(min_ufeat_count)))
 
     res: dict[str, Any] = {
         "lang": lang,

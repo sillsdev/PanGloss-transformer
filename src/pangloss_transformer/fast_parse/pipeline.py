@@ -44,6 +44,11 @@ from pangloss_transformer.corpus.registry import (
     load_exclude_policy,
     merge_exclude_policies,
 )
+from pangloss_transformer.fast_parse._constants import (
+    DEFAULT_HASH_COLUMNS,
+    DEFAULT_HASH_SEEDS,
+    DEFAULT_TABLE_ROWS,
+)
 from pangloss_transformer.fast_parse.rust_frontend import (
     decode_token_strings,
     export_feature_overrides,
@@ -52,12 +57,6 @@ from pangloss_transformer.fast_parse.rust_frontend import (
 )
 from pangloss_transformer.fast_parse.rust_frontend import (
     write_safetensors_pure as _write_safetensors_pure,
-)
-from pangloss_transformer.fast_parse.spacy_exact_gpu import (
-    DEFAULT_HASH_COLUMNS,
-    DEFAULT_HASH_SEEDS,
-    DEFAULT_TABLE_ROWS,
-    extract_token_features,
 )
 from pangloss_transformer.schema.pangloss_u_v2 import (
     UFEAT_V2_DIM,
@@ -511,6 +510,24 @@ def build_root_vocab(
     for tok, _ in kept:
         token_to_id[tok] = len(token_to_id)
     return token_to_id, skipped_guids
+
+
+def compute_root_freqs(
+    lang_data: Sequence[AnnotatedLangData],
+    token_to_id: Mapping[str, int],
+) -> list[int]:
+    """Compute per-root token counts in vocab ID order (0 for reserved special tokens)."""
+    freqs = [0] * len(token_to_id)
+    special_set = set(ROOT_SPECIAL_TOKENS)
+    for item in lang_data:
+        for lemma in item.lemmas:
+            s = lemma.strip()
+            if not s or has_guid(s) or s in special_set:
+                continue
+            rid = token_to_id.get(s)
+            if rid is not None and 0 <= rid < len(freqs):
+                freqs[rid] += 1
+    return freqs
 
 
 def _pack_sentence_dicts(
@@ -1147,6 +1164,10 @@ def build_uv2_shards(
                 sentences, ws_after = _tokenize_file_python(in_file)
                 precomputed = None
                 if wmeta.hash_columns == DEFAULT_HASH_COLUMNS:
+                    from pangloss_transformer.fast_parse.spacy_exact_gpu import (
+                        extract_token_features,
+                    )
+
                     # Compute bucket indices via the shared NumPy path when Rust is absent.
                     precomputed = [
                         extract_token_features(
@@ -1189,12 +1210,17 @@ def build_uv2_shards(
         [data_by_lang[lang] for lang in sorted_langs],
         min_root_freq=min_root_freq,
     )
+    root_freqs = compute_root_freqs(
+        [data_by_lang[lang] for lang in sorted_langs],
+        root_vocab,
+    )
     vocab_payload = {
         "format": "pg-uv2-root-vocab-v1",
         "special_tokens": list(ROOT_SPECIAL_TOKENS),
         "min_root_freq": min_root_freq,
         "vocab_size": len(root_vocab),
         "token_to_id": root_vocab,
+        "freqs": root_freqs,
     }
 
     raw_lang_counts = {lang: data_by_lang[lang].n_sents for lang in sorted_langs}

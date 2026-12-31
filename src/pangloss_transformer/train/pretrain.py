@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import logging
 import math
 import random
 import sys
@@ -41,6 +42,7 @@ from .finetune import (
 
 CKPT_FORMAT = "universal_enhancer_ckpt_v1"
 DEFAULT_SPECIAL_TOKS: tuple[str, ...] = ("<PAD>", "<UNK>", "<MASK>", "<UNPARSED>", "<BOS>", "<EOS>")
+logger = logging.getLogger(__name__)
 
 
 def _parse_int_list(raw: str | None) -> list[int]:
@@ -75,7 +77,17 @@ def _list_shard_paths(data_dir: str | Path) -> list[Path]:
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         entries = manifest.get("shards") or []
-        paths = [d / (e["file"] if isinstance(e, Mapping) else str(e)) for e in entries]
+        paths: list[Path] = []
+        for e in entries:
+            if isinstance(e, Mapping):
+                fname = e.get("filename") or e.get("file")
+                if not fname:
+                    raise KeyError(
+                        f"manifest shard entry missing 'filename' (or 'file'): {e!r}"
+                    )
+                paths.append(d / str(fname))
+            else:
+                paths.append(d / str(e))
         if paths:
             return paths
     st_paths = sorted(d.glob("shard_*.safetensors"))
@@ -93,11 +105,17 @@ def _load_root_vocab(data_dir: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"missing root_vocab.json in {data_dir}")
     data = json.loads(path.read_text(encoding="utf-8"))
     if "vocab_size" not in data:
-        if "tokens" in data:
+        if "token_to_id" in data:
+            data["vocab_size"] = len(data["token_to_id"])
+        elif "tokens" in data:
             data["vocab_size"] = len(data["tokens"])
         elif "id_to_lemma" in data:
             data["vocab_size"] = len(data["id_to_lemma"])
     if "freqs" not in data:
+        logger.warning(
+            "root_vocab.json in %s lacks 'freqs'; falling back to uniform negative proposal",
+            data_dir,
+        )
         data["freqs"] = [1] * int(data["vocab_size"])
     return data
 
@@ -535,6 +553,7 @@ def _run_wsd_training_loop(
             return True
         return max_sents is not None and sents_seen >= max_sents
 
+    empty_shards_in_pass = 0
     while not _done():
         if shard_cursor >= len(shard_paths):
             shard_cursor = 0
@@ -543,6 +562,14 @@ def _run_wsd_training_loop(
         shard = ShardBatchDataset(shard_paths[shard_cursor])
         shard_rng = random.Random((int(seed) * 1_000_003) ^ (epoch * 10_007) ^ shard_cursor)
         batches = length_bucketed_batches(shard.sent_lens, batch_size, rng=shard_rng)
+        if not batches:
+            empty_shards_in_pass += 1
+            if empty_shards_in_pass >= len(shard_paths):
+                raise ValueError("All shards contain 0 sentences")
+            shard_cursor += 1
+            batch_cursor = 0
+            continue
+        empty_shards_in_pass = 0
         if batch_cursor >= len(batches):
             shard_cursor += 1
             batch_cursor = 0
