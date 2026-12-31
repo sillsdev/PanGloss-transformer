@@ -28,14 +28,24 @@ from .registry import (
     CorpusSource,
     ExcludePolicy,
     _base_lang,
+    _normalize_lang,
     validate_profile,
 )
 
 _WS_RE = re.compile(r"\s+")
 _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+_GUTENBERG_START_RE = re.compile(
+    r"^\s*\*{3}\s*START OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b.*\*{3}\s*$",
+    re.IGNORECASE,
+)
+_GUTENBERG_END_RE = re.compile(
+    r"^\s*\*{3}\s*END OF (?:THE|THIS) PROJECT GUTENBERG EBOOK\b.*\*{3}\s*$",
+    re.IGNORECASE,
+)
 
 DEFAULT_OVERSAMPLE_FACTOR = 4
 _ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+_MAX_GUTENDEX_PAGES = 10
 
 ISO1_TO_ISO3: dict[str, str] = {
     "ca": "cat",
@@ -382,22 +392,60 @@ def _fetch_global_voices(
     return results
 
 
-def _gutenberg_urls_from_catalog(catalog_url: str, lang: str) -> list[str]:
+def _strip_gutenberg_boilerplate(lines: Sequence[str]) -> list[str]:
+    """Strip standard Project Gutenberg header and footer boilerplate lines."""
+    start_idx: int | None = None
+    end_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if start_idx is None and _GUTENBERG_START_RE.match(line):
+            start_idx = idx + 1
+            continue
+        if _GUTENBERG_END_RE.match(line):
+            end_idx = idx
+            break
+    return list(lines[start_idx:end_idx])
+
+
+def _gutenberg_urls_from_catalog(
+    catalog_url: str,
+    lang: str,
+    *,
+    max_pages: int = _MAX_GUTENDEX_PAGES,
+) -> list[str]:
     base = _base_lang(lang)
     sep = "&" if "?" in catalog_url else "?"
     query = urllib.parse.urlencode({"languages": base, "copyright": "false"})
-    payload = _http_get_json(f"{catalog_url}{sep}{query}")
+    next_url: str | None = f"{catalog_url}{sep}{query}"
     urls: list[str] = []
-    for book in payload.get("results", []):
-        formats = book.get("formats") or {}
-        for mime, url in formats.items():
-            if not isinstance(url, str):
-                continue
-            if mime.startswith("text/plain"):
-                parsed = urllib.parse.urlsplit(url)
-                if parsed.scheme.lower() in _ALLOWED_URL_SCHEMES:
-                    urls.append(url)
-                    break
+    seen_book_urls: set[str] = set()
+    seen_pages: set[str] = set()
+    pages = 0
+
+    while next_url and pages < max_pages:
+        if next_url in seen_pages:
+            break
+        seen_pages.add(next_url)
+        pages += 1
+        payload = _http_get_json(next_url)
+        if not isinstance(payload, dict):
+            break
+        for book in payload.get("results", []):
+            formats = book.get("formats") or {}
+            for mime, url in formats.items():
+                if not isinstance(url, str):
+                    continue
+                if mime.startswith("text/plain"):
+                    parsed = urllib.parse.urlsplit(url)
+                    if parsed.scheme.lower() in _ALLOWED_URL_SCHEMES:
+                        if url not in seen_book_urls:
+                            seen_book_urls.add(url)
+                            urls.append(url)
+                        break
+        raw_next = payload.get("next")
+        if isinstance(raw_next, str) and raw_next.strip():
+            next_url = urllib.parse.urljoin(next_url, raw_next.strip())
+        else:
+            next_url = None
     return urls
 
 
@@ -414,14 +462,22 @@ def _fetch_gutenberg(
     book_urls = [str(u) for u in explicit_urls]
     if not book_urls:
         catalog_url = str(source.options.get("catalog_url") or "https://gutendex.com/books/")
-        book_urls = _gutenberg_urls_from_catalog(catalog_url, base)
+        raw_max_pages = source.options.get("max_pages")
+        max_pages = (
+            raw_max_pages
+            if isinstance(raw_max_pages, int)
+            and not isinstance(raw_max_pages, bool)
+            and raw_max_pages > 0
+            else _MAX_GUTENDEX_PAGES
+        )
+        book_urls = _gutenberg_urls_from_catalog(catalog_url, base, max_pages=max_pages)
     if not book_urls:
         raise RuntimeError(
             f"No Project Gutenberg URLs resolved for source {source.corpus_id!r}, lang {lang!r}."
         )
     results: list[str] = []
     for url in book_urls:
-        for line in _http_get_lines(url):
+        for line in _strip_gutenberg_boilerplate(_http_get_lines(url)):
             if line.strip():
                 results.append(line)
             if len(results) >= max_items:
@@ -513,7 +569,9 @@ def _fetch_morphynet(
             "{source}/{revision}/{lang3}/{lang3}.{subset}.v1.tsv",
         )
     )
-    results: list[str] = []
+    if not subsets or max_items <= 0:
+        return []
+    subset_entries: list[list[str]] = []
     for subset in subsets:
         url = url_template.format(
             source=source.source,
@@ -523,10 +581,22 @@ def _fetch_morphynet(
             subset=subset,
         )
         entries = _extract_morphynet_entries(_http_get_lines(url))
-        results.extend(entries)
-        if len(results) >= max_items:
+        subset_entries.append(entries[:max_items])
+
+    results: list[str] = []
+    idx = 0
+    while len(results) < max_items:
+        added = False
+        for entries in subset_entries:
+            if idx < len(entries):
+                results.append(entries[idx])
+                added = True
+                if len(results) >= max_items:
+                    break
+        if not added:
             break
-    return results[:max_items]
+        idx += 1
+    return results
 
 
 FETCH_HANDLERS: dict[str, FetchHandler] = {
@@ -549,26 +619,39 @@ def _resolve_languages(
     # Per-source languages are authoritative (single-language UD treebanks can
     # extend beyond profile.default_languages).
     source_excluded = {_base_lang(lang) for lang in source.exclude_languages}
+    source_langs = {_base_lang(lang) for lang in source.languages}
     if requested is not None:
-        cleaned = [lang.strip().lower().replace("_", "-") for lang in requested if lang.strip()]
+        cleaned = [_normalize_lang(lang) for lang in requested if lang.strip()]
+        resolved: list[str] = []
+        seen: set[str] = set()
         for lang in cleaned:
             if policy.is_language_excluded(lang):
                 raise CorpusConfigError(
                     f"Requested language {lang!r} is excluded by family blocklist."
                 )
-            if _base_lang(lang) in source_excluded:
+            base = _base_lang(lang)
+            if base in source_excluded:
                 raise CorpusConfigError(
                     f"Requested language {lang!r} is excluded by source {source.corpus_id!r}."
                 )
-        return [lang for lang in cleaned if _base_lang(lang) in source.languages]
-    effective = [
-        lang
-        for lang in source.languages
-        if not policy.is_language_excluded(lang) and _base_lang(lang) not in source_excluded
-    ]
+            if base in source_langs and base not in seen:
+                seen.add(base)
+                resolved.append(base)
+        return resolved
+    effective: list[str] = []
+    seen_effective: set[str] = set()
+    for lang in source.languages:
+        if policy.is_language_excluded(lang):
+            continue
+        base = _base_lang(lang)
+        if base in source_excluded or base in seen_effective:
+            continue
+        seen_effective.add(base)
+        effective.append(base)
     if not effective:
         raise CorpusConfigError(
-            f"profile {profile.profile!r}, source {source.corpus_id!r}: no allowed languages left."
+            f"profile {profile.profile!r}, source {source.corpus_id!r}: "
+            "no allowed languages left."
         )
     return effective
 

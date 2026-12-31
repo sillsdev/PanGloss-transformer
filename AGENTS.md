@@ -38,9 +38,13 @@ evaluation harnesses, and `PGMLM1`/`PGBASE1` exporters.
 - **Permissive-license gate.** Every external corpus or lexicon loaded at runtime must
   pass license validation and record its license identifier and SHA-256 checksum in
   the generated shard manifest.
-  - Default pretraining sources must be permissive (`CC0-1.0`, `MIT`, `Apache-2.0`).
-  - `MorphyNet` (`CC-BY-SA-4.0`) is strictly **opt-in** via explicit CLI flag and must
-    never be enabled silently by default.
+  - Default pretraining sources (Profile A) must be non-ShareAlike permissive licenses
+    (`CC0-1.0`, `MIT`, `Apache-2.0`, `CC-BY-2.0-FR`, `CC-BY-4.0`, `Public-Domain`).
+  - ShareAlike (`CC-BY-SA`, Profile B) and `MorphyNet` (`CC-BY-SA-4.0`) are strictly
+    **opt-in** via explicit profile/CLI selection and must never be enabled silently by
+    default.
+  - `CC-BY-NC`, `CC-BY-ND`, proprietary/unknown licenses, and unverified web crawls
+    are strictly forbidden.
 
 ## Compute & Scheduling Policy
 

@@ -67,6 +67,7 @@ _BLOCKED_LICENSE_PHRASES: tuple[str, ...] = (
 
 _SPLIT_COMPOUND_RE = re.compile(r"[+,;/]|\band\b")
 _SEGMENT_RE = re.compile(r"[^a-z0-9]+")
+_MIN_SUBSTRING_RULE_LEN = 8
 
 
 class CorpusConfigError(ValueError):
@@ -232,7 +233,7 @@ def _rule_matches_segments(rule: str, segments: Sequence[str]) -> bool:
         target_compact = _compact(target)
         if not target_compact:
             continue
-        if len(target_compact) >= 5:
+        if len(target_compact) >= _MIN_SUBSTRING_RULE_LEN:
             for seg in segments:
                 if target_compact in _compact(seg):
                     return True

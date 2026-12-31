@@ -283,6 +283,18 @@ def test_guardrail_scans_source_options_and_avoids_short_false_positives() -> No
     # Short acronym QED must not falsely match unrelated words like "required".
     assert policy.is_corpus_blocked("example/required-reading") is None
 
+    # Short 5-char rule "oscar" matches whole tokens/separators, not substrings.
+    for blocked in ("oscar", "oscar-2301", "oscar_corpus", "oscar-corpus/OSCAR-2301"):
+        assert policy.is_corpus_blocked(blocked) is not None, f"Should block: {blocked}"
+    for benign in (
+        "example/madagascar-news",
+        "example/lascars-corpus",
+        "example/oscarwilde-works",
+        "example/bioscar-notes",
+        "example/oscars-2024",
+    ):
+        assert policy.is_corpus_blocked(benign) is None, f"False positive: {benign}"
+
 
 def test_guardrail_rejects_share_alike_in_profile_a() -> None:
     policy = load_exclude_policy(EXCLUDE_YAML)
@@ -1044,3 +1056,187 @@ def test_p3_license_and_scheme_and_manifest_strictness(tmp_path: Path) -> None:
     h1 = fetch_mod._plan_sha256(profile, src, ("en",), base_opts, 100)
     h2 = fetch_mod._plan_sha256(profile, src, ("en",), ratio_opts, 100)
     assert h1 != h2
+
+
+def test_morphynet_splits_budget_across_subsets(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_http_get_lines(url: str) -> list[str]:
+        if ".inflectional." in url:
+            return [f"lemma{i}\tform{i}\tN;PL" for i in range(20)]
+        if ".derivational." in url:
+            return [f"base{i}\tderived{i}\tN;DER" for i in range(20)]
+        return []
+
+    monkeypatch.setattr(fetch_mod, "_http_get_lines", fake_http_get_lines)
+    profile_b = load_profile(PROFILE_B_YAML)
+    mn_src = next(s for s in profile_b.sources if s.corpus_id == "morphynet")
+
+    rows = list(fetch_mod._fetch_morphynet(mn_src, "en", 10, None))
+    assert len(rows) == 10
+    inf_rows = [r for r in rows if "\tN;PL" in r]
+    der_rows = [r for r in rows if "\tN;DER" in r]
+    assert len(inf_rows) == 5
+    assert len(der_rows) == 5
+
+    # When one subset is smaller than half the cap, remaining budget goes to the other.
+    def fake_unbalanced(url: str) -> list[str]:
+        if ".inflectional." in url:
+            return [f"lemma{i}\tform{i}\tN;PL" for i in range(20)]
+        if ".derivational." in url:
+            return [f"base{i}\tderived{i}\tN;DER" for i in range(2)]
+        return []
+
+    monkeypatch.setattr(fetch_mod, "_http_get_lines", fake_unbalanced)
+    rows_unbalanced = list(fetch_mod._fetch_morphynet(mn_src, "en", 10, None))
+    assert len(rows_unbalanced) == 10
+    assert sum(1 for r in rows_unbalanced if "\tN;DER" in r) == 2
+    assert sum(1 for r in rows_unbalanced if "\tN;PL" in r) == 8
+
+
+def test_gutenberg_pagination_and_boilerplate_stripping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pages_requested: list[str] = []
+
+    def fake_http_get_lines(url: str) -> list[str]:
+        if "gutendex.com/books/" in url:
+            pages_requested.append(url)
+            if "page=2" in url:
+                return [
+                    json.dumps(
+                        {
+                            "next": None,
+                            "results": [
+                                {
+                                    "formats": {
+                                        "text/plain; charset=utf-8": (
+                                            "https://www.gutenberg.org/book2.txt"
+                                        )
+                                    }
+                                }
+                            ],
+                        }
+                    )
+                ]
+            return [
+                json.dumps(
+                    {
+                        "next": "https://gutendex.com/books/?languages=en&copyright=false&page=2",
+                        "results": [
+                            {
+                                "formats": {
+                                    "text/plain; charset=utf-8": (
+                                        "https://www.gutenberg.org/book1.txt"
+                                    )
+                                }
+                            }
+                        ],
+                    }
+                )
+            ]
+        if url.endswith("book1.txt"):
+            return [
+                "The Project Gutenberg eBook of Book One",
+                "Release date: January 1, 2000",
+                "*** START OF THE PROJECT GUTENBERG EBOOK BOOK ONE ***",
+                "First line of book one.",
+                "*** END OF THE PROJECT GUTENBERG EBOOK BOOK ONE ***",
+                "Full license text for book one.",
+            ]
+        if url.endswith("book2.txt"):
+            return [
+                "Header for book two",
+                "*** START OF THIS PROJECT GUTENBERG EBOOK BOOK TWO ***",
+                "First line of book two.",
+                "Second line of book two.",
+                "*** END OF THIS PROJECT GUTENBERG EBOOK BOOK TWO ***",
+                "Footer for book two.",
+            ]
+        return []
+
+    monkeypatch.setattr(fetch_mod, "_http_get_lines", fake_http_get_lines)
+    profile_a = load_profile(PROFILE_A_YAML)
+    gut_src = next(s for s in profile_a.sources if s.corpus_id == "project-gutenberg")
+
+    rows = list(fetch_mod._fetch_gutenberg(gut_src, "en", 10, None))
+    assert len(pages_requested) == 2
+    assert rows == [
+        "First line of book one.",
+        "First line of book two.",
+        "Second line of book two.",
+    ]
+
+    # Cyclic or endless pagination stops at the page cap.
+    seen_pages = 0
+
+    def fake_endless(url: str) -> list[str]:
+        nonlocal seen_pages
+        if "gutendex.com/books/" in url:
+            seen_pages += 1
+            return [
+                json.dumps(
+                    {
+                        "next": (
+                            "https://gutendex.com/books/"
+                            f"?languages=en&copyright=false&page={seen_pages + 1}"
+                        ),
+                        "results": [
+                            {
+                                "formats": {
+                                    "text/plain": f"https://www.gutenberg.org/b{seen_pages}.txt"
+                                }
+                            }
+                        ],
+                    }
+                )
+            ]
+        return []
+
+    monkeypatch.setattr(fetch_mod, "_http_get_lines", fake_endless)
+    urls = fetch_mod._gutenberg_urls_from_catalog("https://gutendex.com/books/", "en")
+    assert seen_pages == fetch_mod._MAX_GUTENDEX_PAGES
+    assert len(urls) == fetch_mod._MAX_GUTENDEX_PAGES
+
+
+def test_subtag_languages_normalize_consistently_in_manifest(tmp_path: Path) -> None:
+    fixtures = tmp_path / "fixtures"
+    ep_dir = fixtures / "europarl-v7"
+    ep_dir.mkdir(parents=True)
+    (ep_dir / "en.txt").write_text("One.\nTwo.\nThree.\n", encoding="utf-8")
+    (ep_dir / "fi.txt").write_text("Yksi.\nKaksi.\n", encoding="utf-8")
+
+    profile = load_profile(PROFILE_A_YAML)
+    results = fetch_profile(
+        profile,
+        FetchOptions(
+            output_dir=tmp_path / "data",
+            manifest_dir=tmp_path / "manifests",
+            sources=("europarl-v7",),
+            languages=("en-US", "en_GB", "fi-FI"),
+            local_fixtures_dir=fixtures,
+            created_utc="2026-01-01T00:00:00Z",
+        ),
+    )
+    assert len(results) == 1
+    manifest = results[0].manifest
+    assert manifest.languages == ["en", "fi"]
+    assert manifest.sentence_counts == {"en": 3, "fi": 2}
+    assert set(manifest.split_counts) == {"en", "fi"}
+    assert results[0].output_path is not None
+    assert (results[0].output_path / "en").is_dir()
+    assert (results[0].output_path / "fi").is_dir()
+    assert not (results[0].output_path / "en-us").exists()
+    assert not (results[0].output_path / "fi-fi").exists()
+    assert verify_manifest(results[0].manifest_path, results[0].output_path) is True
+
+    # Excluded subtags are still rejected.
+    with pytest.raises(CorpusConfigError, match="excluded"):
+        fetch_profile(
+            profile,
+            FetchOptions(
+                output_dir=tmp_path / "data2",
+                manifest_dir=tmp_path / "manifests2",
+                sources=("europarl-v7",),
+                languages=("swh-KE",),
+                dry_run=True,
+            ),
+        )
