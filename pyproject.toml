@@ -1,0 +1,53 @@
+[project]
+name = "pangloss-transformer"
+version = "0.1.0"
+description = "PanGloss-U v2 universal morphology pretraining, fine-tuning, and PGMLM1/PGBASE1 export pipeline."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.6",
+    "numpy>=1.26",
+]
+
+[project.optional-dependencies]
+pretrain = [
+    "spacy>=3.7",
+    "datasets>=2.19",
+    "transformers>=4.40",
+]
+eval = [
+    "datasets>=2.19",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[project.scripts]
+pg-transformer = "pangloss_transformer.cli:main"
+
+[project.urls]
+Repository = "https://github.com/sillsdev/PanGloss-transformer"
+PanGloss = "https://github.com/sillsdev/PanGloss"
+
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pangloss_transformer"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_functions = ["test_*"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

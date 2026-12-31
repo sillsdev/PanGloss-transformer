@@ -1,0 +1,50 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+
+# Test / lint caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+
+# Model checkpoints & binary artifacts (never commit weights)
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.pgmlm1
+*.pgbase1
+*.pgpack
+
+# Linguistic data, corpora, FieldWorks databases & sealed evaluation sets
+*.fwdata
+*.conllu
+*.tsv
+*.npy
+*.npz
+*.parquet
+*.jsonl
+*.bin
+*.gz
+*.zip
+*.xml
+*.lift
+*.sfm
+data/
+out/
+reports/
+sealed/
+
+# Secrets / local environment files
+.env
+.env.*
+
+# Editor / OS
+.DS_Store
+*.swp

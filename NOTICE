@@ -1,0 +1,31 @@
+PanGloss-transformer
+Copyright (c) 2026 SIL LSDev
+
+This repository is licensed under the MIT License (see LICENSE).
+
+No third-party corpora, lexicons, or pretrained model weights are bundled in
+this repository. Scripts in this repository may optionally download external
+resources at runtime only, subject to their respective licenses and terms:
+
+1. Europarl Parallel Corpus (CC0-1.0)
+   License: Creative Commons Zero v1.0 Universal (CC0-1.0)
+   Usage: Optional runtime-only pretraining text fetched by data-preparation
+   scripts. Public domain dedication; not redistributed in this repository.
+
+2. spaCy & spaCy language models (MIT)
+   License: MIT License
+   Usage: Optional runtime-only tokenization, lemmatization, and UD tagging
+   via the `[pretrain]` extra. Not redistributed in this repository.
+
+3. LaBSE — Language-Agnostic BERT Sentence Embedding (Apache-2.0)
+   License: Apache License 2.0
+   Usage: Optional runtime-only semantic root-vector seeding via the
+   `[pretrain]` extra. Not redistributed in this repository.
+
+4. MorphyNet v1 (CC-BY-SA-4.0, OPT-IN ONLY)
+   License: Creative Commons Attribution-ShareAlike 4.0 International
+   (CC-BY-SA-4.0), Batsuren et al. (2021).
+   Usage: Strictly opt-in runtime-only derivational morphology lexicon
+   (enabled only when explicitly passed via CLI flag). Not redistributed in
+   this repository. Verify ShareAlike obligations before distributing any
+   artifact derived from MorphyNet-enabled training runs.
