@@ -518,7 +518,7 @@ def test_cli_sanitized_cmd_includes_spacy_model(
             "--input",
             f"en={en_file}",
             "--spacy-model",
-            "en=en_core_web_sm",
+            "en=/opt/models/en_core_web_sm",
             "--out-dir",
             str(tmp_path / "out"),
             "--dry-run",
@@ -528,6 +528,7 @@ def test_cli_sanitized_cmd_includes_spacy_model(
     cmd = list(captured["command"])  # type: ignore[arg-type]
     assert "--spacy-model" in cmd
     assert "en=en_core_web_sm" in cmd
+    assert "/opt/models/" not in " ".join(cmd)
 
 
 def test_upos_lookup_restricts_to_upos_17_set() -> None:
@@ -674,6 +675,18 @@ def test_atomic_staging_cleans_stale_shards_and_preserves_on_failure(tmp_path: P
     ]
     assert len(res.shard_paths) == 2
 
+    # Out path pointing to an existing regular file raises NotADirectoryError.
+    not_a_dir = tmp_path / "existing_file"
+    not_a_dir.write_text("file", encoding="utf-8")
+    with pytest.raises(NotADirectoryError, match="not a directory"):
+        build_uv2_shards(
+            {"en": en_file},
+            not_a_dir,
+            n_shards=1,
+            use_rust=False,
+            annotator=_mock_annotator,
+        )
+
     # Failing run leaves existing out_dir untouched and removes temp staging dir.
     before_manifest = (out_dir / "manifest.json").read_bytes()
 
@@ -800,6 +813,91 @@ def test_vectorized_attr_overrides_in_spacy_gpu_annotator(
     )
     # Base morph_feats contains 1 GUID once; must not be double-counted on override rebuild.
     assert res.skipped_guids == 1
+
+
+def test_attr_overrides_with_empty_base_morph_classes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a pipeline has no morph head (base_n_cls == 0), slot 0 stays empty UNK."""
+
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = np.asarray(arr)
+
+        def to(self, device: object = None, non_blocking: bool = False) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self.arr
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.inference_mode = lambda: nullcontext()  # type: ignore[attr-defined]
+    fake_torch.from_numpy = lambda arr: _FakeTensor(arr)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    meta = types.SimpleNamespace(
+        morph_pos=(),
+        morph_feats=(),
+        tag_labels=("NN", "VBZ"),
+        attr_rule_entries={
+            ("VBZ", "runs"): ((0, "VERB", "Number=Sing|Person=3|Tense=Pres", None),),
+        },
+        tag_attr_rules={},
+        tag_lower_attr_rules={},
+        lower_attr_rules={},
+        lexeme_norm={},
+        symbol_ids={},
+    )
+
+    class _NoMorphModel:
+        weights_meta = meta
+        embed_table = types.SimpleNamespace(device="cpu")
+        n_cols = len(DEFAULT_HASH_COLUMNS)
+        hash_columns = DEFAULT_HASH_COLUMNS
+        hash_seeds = DEFAULT_HASH_SEEDS
+        table_rows = DEFAULT_TABLE_ROWS
+
+        def predict_ids(
+            self,
+            idx_t: _FakeTensor,
+            mask_t: _FakeTensor,
+            *,
+            indices_are_offset: bool = False,
+        ) -> dict[str, _FakeTensor]:
+            # Only tag head present: [0 (NN), 1 (VBZ), 0 (NN)]
+            tag = np.array([[0, 1, 0]], dtype=np.int32)
+            return {"tag": _FakeTensor(tag)}
+
+        def _decode_lemma(
+            self,
+            text: str,
+            upos: str,
+            morph_str: str,
+            lem_cls: int | None,
+            lemma_override: str | None,
+            is_sent_start: bool,
+        ) -> str:
+            return text.lower()
+
+    res = _annotate_with_spacy_gpu(
+        "en",
+        0,
+        [["cat", "runs", "dog"]],
+        precomputed_indices=None,
+        whitespace_after=None,
+        model=_NoMorphModel(),
+        batch_size=8,
+    )
+    assert res.upos_ids.tolist() == [UPOS_TO_ID["UNK"], UPOS_TO_ID["VERB"], UPOS_TO_ID["UNK"]]
+    assert res.ufeat_offsets[0] == res.ufeat_offsets[1]
+    expected_runs = ud_feats_to_ufeat_ids("Number=Sing|Person=3|Tense=Pres", upos="VERB")
+    assert tuple(int(x) for x in res.ufeat_ids[res.ufeat_offsets[1] : res.ufeat_offsets[2]]) == (
+        expected_runs
+    )
+    assert res.ufeat_offsets[2] == res.ufeat_offsets[3]
 
 
 def test_interleave_edge_cases() -> None:

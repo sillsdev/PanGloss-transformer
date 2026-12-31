@@ -698,7 +698,14 @@ def _annotate_with_spacy_gpu(
         )
 
     meta = model.weights_meta
-    base_n_cls = len(meta.morph_pos)
+    base_pos = list(meta.morph_pos)
+    base_feats = list(meta.morph_feats)
+    if not base_pos:
+        # Reserve slot 0 for un-overridden tokens when a pipeline has no morph head
+        # so attr_rules overrides never collide with the default class index 0.
+        base_pos = [""]
+        base_feats = [""]
+    base_n_cls = len(base_pos)
     has_attr_rules = bool(
         meta.attr_rule_entries
         or meta.tag_attr_rules
@@ -810,9 +817,9 @@ def _annotate_with_spacy_gpu(
                     else:
                         lemmas_all[gidx] = lemma_s.strip()
 
-    if base_n_cls or extra_pos:
-        all_pos = [*meta.morph_pos, *extra_pos]
-        all_feats = [*meta.morph_feats, *extra_feats]
+    if meta.morph_pos or extra_pos:
+        all_pos = [*base_pos, *extra_pos]
+        all_feats = [*base_feats, *extra_feats]
         morph_table = build_morph_lookup(all_pos, all_feats)
         upos_ids, ufeat_ids, ufeat_offsets = morph_table.map_classes(morph_cls_all)
         skipped_guids = morph_table.skipped_guids + lemma_skipped_guids
@@ -1201,6 +1208,8 @@ def build_uv2_shards(
     )
 
     resolved_out = out_path.resolve()
+    if resolved_out.exists() and not resolved_out.is_dir():
+        raise NotADirectoryError(f"Output path exists and is not a directory: {out_path}")
     resolved_out.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = resolved_out.parent / f".{resolved_out.name}.tmp.{os.getpid()}"
     backup_dir = resolved_out.parent / f".{resolved_out.name}.bak.{os.getpid()}"

@@ -61,7 +61,7 @@ def _cmd_fast_shard(args: argparse.Namespace) -> int:
         sanitized_cmd.extend(["--input", f"{lang}={Path(raw_path).name}"])
     if spacy_models:
         for lang, model_name in sorted(spacy_models.items()):
-            sanitized_cmd.extend(["--spacy-model", f"{lang}={model_name}"])
+            sanitized_cmd.extend(["--spacy-model", f"{lang}={Path(model_name).name}"])
     sanitized_cmd.extend(
         [
             "--out-dir",
