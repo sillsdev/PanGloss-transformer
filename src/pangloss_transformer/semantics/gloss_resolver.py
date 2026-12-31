@@ -52,16 +52,28 @@ class ResolvedGloss:
 
 
 def _strip_parentheticals(text: str) -> str:
-    """Remove balanced ``(...)`` note groups without backtracking."""
-    out: list[str] = []
-    depth = 0
-    for ch in text:
+    """Remove only matched ``(...)`` note groups, leaving unmatched parens intact."""
+    stack: list[int] = []
+    spans: list[tuple[int, int]] = []
+    for idx, ch in enumerate(text):
         if ch == "(":
-            depth += 1
-        elif ch == ")" and depth > 0:
-            depth -= 1
-        elif depth == 0:
-            out.append(ch)
+            stack.append(idx)
+        elif ch == ")" and stack:
+            start = stack.pop()
+            end = idx + 1
+            while spans and spans[-1][0] >= start:
+                spans.pop()
+            spans.append((start, end))
+    if not spans:
+        return text
+    out: list[str] = []
+    pos = 0
+    for start, end in spans:
+        if start > pos:
+            out.append(text[pos:start])
+        pos = end
+    if pos < len(text):
+        out.append(text[pos:])
     return "".join(out)
 
 
@@ -105,11 +117,22 @@ def split_gloss_senses(text: str | None) -> tuple[str, ...]:
     return tuple(segments)
 
 
+def _strip_edge_punct(text: str) -> str:
+    """Strip leading and trailing Unicode punctuation characters."""
+    start = 0
+    end = len(text)
+    while start < end and unicodedata.category(text[start]).startswith("P"):
+        start += 1
+    while end > start and unicodedata.category(text[end - 1]).startswith("P"):
+        end -= 1
+    return text[start:end]
+
+
 def normalize_for_echo(text: str) -> str:
-    """Normalize text for case-insensitive, diacritic-insensitive echo checks."""
+    """Normalize text for case-, diacritic-, and edge-punctuation-insensitive echo checks."""
     decomposed = unicodedata.normalize("NFD", text)
     stripped = "".join(ch for ch in decomposed if unicodedata.category(ch) != "Mn")
-    return _collapse_ws(stripped).casefold()
+    return _strip_edge_punct(_collapse_ws(stripped)).strip().casefold()
 
 
 def is_form_echo(gloss: str, form: str | None) -> bool:
@@ -142,13 +165,20 @@ def resolve_gloss(
         segments = split_gloss_senses(raw)
         if not segments:
             continue
-        primary = segments[0]
-        alternatives = segments[1:]
+        non_echo = [seg for seg in segments if not is_form_echo(seg, form)]
+        if non_echo:
+            return ResolvedGloss(
+                primary=non_echo[0],
+                alternatives=tuple(non_echo[1:]),
+                source=source,
+                is_echo=False,
+                skipped_guid=skipped_guid,
+            )
         return ResolvedGloss(
-            primary=primary,
-            alternatives=alternatives,
+            primary=segments[0],
+            alternatives=segments[1:],
             source=source,
-            is_echo=is_form_echo(primary, form),
+            is_echo=True,
             skipped_guid=skipped_guid,
         )
 

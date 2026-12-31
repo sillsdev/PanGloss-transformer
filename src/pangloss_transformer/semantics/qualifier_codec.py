@@ -128,11 +128,12 @@ class StaticGlossTable:
         self._dim = dim
         self._eps = eps
         self._matrix = np.stack(rows, axis=0)
+        self._matrix.setflags(write=False)
         self._exact_index: dict[str, int] = {}
         self._lower_index: dict[str, int] = {}
         for idx, key in enumerate(keys):
             self._exact_index[key] = idx
-            self._lower_index.setdefault(key.casefold(), idx)
+            self._lower_index[key.casefold()] = idx
 
     @property
     def dim(self) -> int:
@@ -180,31 +181,64 @@ class StaticGlossTable:
         unit, norm = _l2_normalize(acc, eps=self._eps)
         if norm == 0.0:
             return None
-        return unit.astype(np.float32, copy=False)
+        out = unit.astype(np.float32, copy=False)
+        out.setflags(write=False)
+        return out
 
 
-def _lookup_vector(
-    lookup: GlossVectorLookup | Mapping[str, np.ndarray],
-    term: str,
-) -> np.ndarray | None:
-    if not term or has_guid(term):
-        return None
-    if isinstance(lookup, Mapping):
-        vec = lookup.get(term)
-        if vec is None:
-            vec = lookup.get(term.casefold())
-        return None if vec is None else np.asarray(vec)
-    return lookup.get(term)
+def _combine_unchecked(
+    head_vec: np.ndarray | None,
+    qualifier_vecs: Sequence[np.ndarray | None],
+    *,
+    w_0: float,
+    lambda_decay: float,
+    eps: float,
+    dim: int,
+    out_dtype: np.dtype[np.floating],
+) -> np.ndarray:
+    """Fast internal Gram-Schmidt geometric-decay combiner (assumes validated params).
 
+    Returns a zero vector (ungrounded) whenever ``head_vec`` is missing, zero,
+    or non-finite rather than silently promoting a qualifier to act as the head.
+    Computes dot products and orthogonalization in ``float64`` (both faster and
+    more accurate than ``float32`` on CPU for collinear cancellation) and casts
+    once to ``out_dtype`` on return.
+    """
+    if head_vec is None:
+        return np.zeros(dim, dtype=out_dtype)
 
-def _infer_dim(lookup: GlossVectorLookup | Mapping[str, np.ndarray]) -> int:
-    if isinstance(lookup, Mapping):
-        for val in lookup.values():
-            arr = np.asarray(val)
-            if arr.ndim == 1 and arr.size > 0:
-                return int(arr.size)
-        raise ValueError("Cannot infer vector dimension from empty mapping")
-    return lookup.dim
+    h64 = np.asarray(head_vec, dtype=np.float64)
+    eps2 = eps * eps
+    hn2 = float(np.dot(h64, h64))
+    if not math.isfinite(hn2) or hn2 <= eps2:
+        return np.zeros(dim, dtype=out_dtype)
+
+    e_head = h64 * (1.0 / math.sqrt(hn2))
+    basis: list[np.ndarray] = [e_head]
+    combined = e_head.copy()
+    weight = w_0
+
+    for q_vec in qualifier_vecs:
+        if q_vec is not None:
+            q64 = np.asarray(q_vec, dtype=np.float64)
+            qn2 = float(np.dot(q64, q64))
+            if math.isfinite(qn2) and qn2 > eps2:
+                # Modified Gram-Schmidt orthogonalization against head and prior qualifiers.
+                residual = q64 * (1.0 / math.sqrt(qn2))
+                for b in basis:
+                    residual = residual - float(np.dot(residual, b)) * b
+                rn2 = float(np.dot(residual, residual))
+                if math.isfinite(rn2) and rn2 > eps2:
+                    u_k = residual * (1.0 / math.sqrt(rn2))
+                    basis.append(u_k)
+                    combined += weight * u_k
+        weight *= lambda_decay
+
+    cn2 = float(np.dot(combined, combined))
+    if not math.isfinite(cn2) or cn2 <= eps2:
+        return np.zeros(dim, dtype=out_dtype)
+    combined *= 1.0 / math.sqrt(cn2)
+    return combined.astype(out_dtype, copy=False)
 
 
 def combine_head_and_qualifiers(
@@ -219,8 +253,11 @@ def combine_head_and_qualifiers(
 ) -> np.ndarray:
     """Combine a head vector and ordered qualifier vectors via Gram-Schmidt decay.
 
+    Returns a zero vector (ungrounded) when ``head_vec`` is missing, zero, or
+    non-finite so a qualifier is never silently promoted to act as the head.
     Degenerate, non-finite, or collinear qualifier vectors whose orthogonal
-    residual norm falls at or below ``eps`` are skipped without producing NaNs.
+    residual norm falls at or below ``eps`` are skipped without producing NaNs
+    while preserving positional decay indices for subsequent qualifiers.
     """
     _validate_decay_params(w_0, lambda_decay, eps)
 
@@ -247,41 +284,15 @@ def combine_head_and_qualifiers(
         else (inferred_dtype if inferred_dtype is not None else np.dtype(np.float32))
     )
 
-    basis: list[np.ndarray] = []
-    combined = np.zeros(resolved_dim, dtype=np.float64)
-
-    if head_vec is not None:
-        h_arr = np.asarray(head_vec, dtype=np.float64)
-        e_head, h_norm = _l2_normalize(h_arr, eps=eps)
-        if h_norm > 0.0:
-            basis.append(e_head)
-            combined = e_head.copy()
-
-    for idx, q_vec in enumerate(qualifier_vecs, start=1):
-        if q_vec is None:
-            continue
-        q_arr = np.asarray(q_vec, dtype=np.float64)
-        if not np.all(np.isfinite(q_arr)):
-            continue
-        q_norm = float(np.linalg.norm(q_arr))
-        if not math.isfinite(q_norm) or q_norm <= eps:
-            continue
-
-        # Modified Gram-Schmidt orthogonalization against head and prior qualifiers.
-        residual = q_arr / q_norm
-        for b in basis:
-            residual = residual - float(np.dot(residual, b)) * b
-
-        u_k, r_norm = _l2_normalize(residual, eps=eps)
-        if r_norm == 0.0:
-            continue
-
-        basis.append(u_k)
-        weight = w_0 * (lambda_decay ** (idx - 1))
-        combined = combined + weight * u_k
-
-    result, _ = _l2_normalize(combined, eps=eps)
-    return result.astype(out_dtype, copy=False)
+    return _combine_unchecked(
+        head_vec,
+        qualifier_vecs,
+        w_0=float(w_0),
+        lambda_decay=float(lambda_decay),
+        eps=float(eps),
+        dim=resolved_dim,
+        out_dtype=out_dtype,
+    )
 
 
 def encode_qualified_gloss(
@@ -292,15 +303,22 @@ def encode_qualified_gloss(
     lambda_decay: float = DEFAULT_LAMBDA_DECAY,
     eps: float = DEFAULT_EPS,
 ) -> np.ndarray:
-    """Parse ``gloss`` and encode it using ``lookup`` with Gram-Schmidt decay."""
+    """Parse ``gloss`` and encode it as ``float32`` using ``lookup``."""
     _validate_decay_params(w_0, lambda_decay, eps)
-    dim = _infer_dim(lookup)
+    resolved_lookup: GlossVectorLookup = (
+        StaticGlossTable(lookup, normalize=True, eps=eps)
+        if isinstance(lookup, Mapping)
+        else lookup
+    )
+    dim = resolved_lookup.dim
     head, qualifiers = parse_qualified_gloss(gloss)
     if not head:
         return np.zeros(dim, dtype=np.float32)
 
-    head_vec = _lookup_vector(lookup, head)
-    qual_vecs = [_lookup_vector(lookup, q) for q in qualifiers]
+    head_vec = resolved_lookup.get(head)
+    if head_vec is None:
+        return np.zeros(dim, dtype=np.float32)
+    qual_vecs = [resolved_lookup.get(q) for q in qualifiers]
     return combine_head_and_qualifiers(
         head_vec,
         qual_vecs,
@@ -308,6 +326,7 @@ def encode_qualified_gloss(
         lambda_decay=lambda_decay,
         eps=eps,
         dim=dim,
+        dtype=np.float32,
     )
 
 
@@ -331,6 +350,7 @@ class QualifierCodec:
         self._w_0 = float(w_0)
         self._lambda_decay = float(lambda_decay)
         self._eps = float(eps)
+        self._out_dtype = np.dtype(np.float32)
 
     @property
     def dim(self) -> int:
@@ -347,17 +367,29 @@ class QualifierCodec:
     def encode_parsed(self, head: str, qualifiers: Sequence[str] = ()) -> np.ndarray:
         """Encode an already-parsed ``(head, qualifiers)`` pair."""
         if not head or has_guid(head):
-            return np.zeros(self._dim, dtype=np.float32)
+            return np.zeros(self._dim, dtype=self._out_dtype)
         head_vec = self._lookup.get(head)
+        if head_vec is None:
+            return np.zeros(self._dim, dtype=self._out_dtype)
+        if not qualifiers:
+            return _combine_unchecked(
+                head_vec,
+                (),
+                w_0=self._w_0,
+                lambda_decay=self._lambda_decay,
+                eps=self._eps,
+                dim=self._dim,
+                out_dtype=self._out_dtype,
+            )
         qual_vecs = [self._lookup.get(q) for q in qualifiers]
-        return combine_head_and_qualifiers(
+        return _combine_unchecked(
             head_vec,
             qual_vecs,
             w_0=self._w_0,
             lambda_decay=self._lambda_decay,
             eps=self._eps,
             dim=self._dim,
-            dtype=np.float32,
+            out_dtype=self._out_dtype,
         )
 
     def encode(self, gloss: str) -> np.ndarray:
@@ -392,6 +424,9 @@ def film_modulate(
     When ``normalize=True``, L2-normalizes the resulting vector (returning zeros
     if degenerate). Defaults to ``normalize=False`` to match the exact formula.
     """
+    if not math.isfinite(eps) or eps <= 0.0:
+        raise ValueError(f"eps must be finite and > 0, got {eps!r}")
+
     h_arr = np.asarray(e_head)
     q_arr = np.asarray(v_qual)
     g_arr = np.asarray(u_gamma)
@@ -407,6 +442,15 @@ def film_modulate(
         raise ValueError(f"u_gamma must have shape {(d_head, d_qual)}, got {g_arr.shape}")
     if b_arr.shape != (d_head, d_qual):
         raise ValueError(f"u_beta must have shape {(d_head, d_qual)}, got {b_arr.shape}")
+
+    for name, arr in (
+        ("e_head", h_arr),
+        ("v_qual", q_arr),
+        ("u_gamma", g_arr),
+        ("u_beta", b_arr),
+    ):
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"{name} must contain only finite values")
 
     out_dtype = np.result_type(h_arr, q_arr, g_arr, b_arr, np.float32)
     h64 = h_arr.astype(np.float64, copy=False)
