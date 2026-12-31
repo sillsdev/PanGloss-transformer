@@ -1,7 +1,9 @@
-# ADR 0005: Long-term goals, execution order, and publication benchmarks
+---
+status: accepted
+date: 2026-12-31
+---
 
-- **Status:** Accepted
-- **Date:** 2026-12-31
+# 0005: Long-term goals, execution order, and publication benchmarks
 
 ## Context
 
@@ -37,7 +39,7 @@ base (`PGBASE1`, `#5`) on small FieldWorks/PanGloss corpora (500 to 5,000 verses
 - **PanGloss dependencies:** `sillsdev/PanGloss#1785` (contextual morphological
   LM), `#1833` (scored suggestion readings), `#1664` (structured
   `head.qualifier` glosses), `#1853` (word translation), and `#2120` (compound
-  readings, paired with future exploration `#13`).
+  readings, paired with future exploration `sillsdev/PanGloss-transformer#13`).
 
 ### Goal 2 (Next): Morpheme-bundle translation head-to-head with fine-tuned NLLB-200 1.3B
 

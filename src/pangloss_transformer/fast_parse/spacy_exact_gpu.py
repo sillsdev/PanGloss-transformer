@@ -11,6 +11,7 @@ import feature extraction, hashing, and edit-tree utilities without CUDA wheels.
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -222,11 +223,14 @@ def _extract_features_from_tokens(
         has_ws = (i < n - 1) if whitespace_after is None else bool(whitespace_after[i])
         for c, col in enumerate(columns):
             if col == "NORM":
-                lower = text.lower()
-                h = _lookup_symbol_or_hash(lower, symbol_ids)
-                if lexeme_norm is not None:
-                    h = lexeme_norm.get(h, h)
-                arr[i, c] = h
+                if not text:
+                    arr[i, c] = 0
+                else:
+                    lower = text.lower()
+                    h = _lookup_symbol_or_hash(lower, symbol_ids)
+                    if lexeme_norm is not None:
+                        h = lexeme_norm.get(h, h)
+                    arr[i, c] = h
             elif col == "PREFIX":
                 arr[i, c] = _lookup_symbol_or_hash(text[:1], symbol_ids) if text else 0
             elif col == "SUFFIX":
@@ -264,7 +268,7 @@ def extract_token_features(
         if feats.ndim == 1:
             feats = feats.reshape(len(doc_or_tokens), len(columns))
     else:
-        if isinstance(doc_or_tokens, (str, bytes)):
+        if isinstance(doc_or_tokens, str | bytes):
             raise TypeError("doc_or_tokens must be a spaCy Doc or sequence of token strings")
         tokens = list(doc_or_tokens)
         feats = _extract_features_from_tokens(
@@ -469,6 +473,9 @@ class SpacySmWeights:
     lower_attr_rules: dict[str, tuple[str | None, str | None, str | None]] = field(
         default_factory=dict
     )
+    attr_rule_entries: dict[
+        tuple[str | None, str | None], tuple[tuple[int, str | None, str | None, str | None], ...]
+    ] = field(default_factory=dict)
     rule_lemmatizer_tables: dict[str, Any] | None = None
     rule_lemma_fn: Callable[[str, str, str, bool], str] | None = field(default=None, repr=False)
 
@@ -517,7 +524,7 @@ def _expand_str_matcher_values(spec: Any) -> list[str] | None:
         return [spec]
     if isinstance(spec, dict) and set(spec.keys()) == {"IN"}:
         vals = spec["IN"]
-        if isinstance(vals, (list, tuple, set)) and all(isinstance(v, str) for v in vals):
+        if isinstance(vals, list | tuple | set) and all(isinstance(v, str) for v in vals):
             return [str(v) for v in vals]
     return None
 
@@ -528,29 +535,47 @@ def _extract_single_token_attr_rules(
     dict[str, tuple[str | None, str | None, str | None]],
     dict[tuple[str, str], tuple[str | None, str | None, str | None]],
     dict[str, tuple[str | None, str | None, str | None]],
+    dict[
+        tuple[str | None, str | None], tuple[tuple[int, str | None, str | None, str | None], ...]
+    ],
 ]:
     tag_rules: dict[str, tuple[str | None, str | None, str | None]] = {}
     tag_lower_rules: dict[tuple[str, str], tuple[str | None, str | None, str | None]] = {}
     lower_rules: dict[str, tuple[str | None, str | None, str | None]] = {}
+    raw_entries: dict[
+        tuple[str | None, str | None], list[tuple[int, str | None, str | None, str | None]]
+    ] = {}
+
+    def _unpack(attrs: Mapping[str, Any]) -> tuple[str | None, str | None, str | None]:
+        pos = str(attrs["POS"]) if "POS" in attrs else None
+        if "MORPH" in attrs:
+            m_val = attrs["MORPH"]
+            morph: str | None = "" if m_val in ("_", None) else str(m_val)
+        else:
+            morph = None
+        lemma = str(attrs["LEMMA"]) if "LEMMA" in attrs else None
+        return (pos, morph, lemma)
 
     def _merge(
         prev: tuple[str | None, str | None, str | None] | None,
-        attrs: Mapping[str, Any],
+        update: tuple[str | None, str | None, str | None],
     ) -> tuple[str | None, str | None, str | None]:
         pos, morph, lemma = prev if prev is not None else (None, None, None)
-        if "POS" in attrs:
-            pos = str(attrs["POS"])
-        if "MORPH" in attrs:
-            m_val = attrs["MORPH"]
-            morph = "" if m_val in ("_", None) else str(m_val)
-        if "LEMMA" in attrs:
-            lemma = str(attrs["LEMMA"])
+        u_pos, u_morph, u_lemma = update
+        if u_pos is not None:
+            pos = u_pos
+        if u_morph is not None:
+            morph = u_morph
+        if u_lemma is not None:
+            lemma = u_lemma
         return (pos, morph, lemma)
 
+    seq = 0
     for entry in getattr(ar, "patterns", ()):
         attrs = entry.get("attrs", {})
         if not any(k in attrs for k in ("POS", "MORPH", "LEMMA")):
             continue
+        update = _unpack(attrs)
         for pat in entry.get("patterns", ()):
             if len(pat) != 1:
                 continue
@@ -567,58 +592,100 @@ def _extract_single_token_attr_rules(
                 for tv in tag_vals:
                     for lv in low_vals:
                         key = (tv, lv)
-                        tag_lower_rules[key] = _merge(tag_lower_rules.get(key), attrs)
+                        tag_lower_rules[key] = _merge(tag_lower_rules.get(key), update)
+                        raw_entries.setdefault((tv, lv), []).append((seq, *update))
+                seq += 1
             elif has_tag_key:
                 tag_vals = _expand_str_matcher_values(tok_pat["TAG"])
                 if tag_vals is None:
                     continue
                 for tv in tag_vals:
-                    tag_rules[tv] = _merge(tag_rules.get(tv), attrs)
+                    tag_rules[tv] = _merge(tag_rules.get(tv), update)
+                    raw_entries.setdefault((tv, None), []).append((seq, *update))
+                seq += 1
             elif has_lower_key:
                 low_vals = _expand_str_matcher_values(tok_pat["LOWER"])
                 if low_vals is None:
                     continue
                 for lv in low_vals:
-                    lower_rules[lv] = _merge(lower_rules.get(lv), attrs)
-    return tag_rules, tag_lower_rules, lower_rules
+                    lower_rules[lv] = _merge(lower_rules.get(lv), update)
+                    raw_entries.setdefault((None, lv), []).append((seq, *update))
+                seq += 1
+    attr_rule_entries = {k: tuple(v) for k, v in raw_entries.items()}
+    return tag_rules, tag_lower_rules, lower_rules, attr_rule_entries
+
+
+def _apply_attr_rules(
+    meta: SpacySmWeights,
+    tag_s: str,
+    lower: str,
+    upos_s: str,
+    morph_s: str,
+) -> tuple[str, str, str | None]:
+    lemma_override: str | None = None
+    if meta.attr_rule_entries:
+        matched: list[tuple[int, str | None, str | None, str | None]] = []
+        if tag_s:
+            matched.extend(meta.attr_rule_entries.get((tag_s, None), ()))
+            matched.extend(meta.attr_rule_entries.get((tag_s, lower), ()))
+        matched.extend(meta.attr_rule_entries.get((None, lower), ()))
+        if not matched:
+            return upos_s, morph_s, None
+        matched.sort(key=lambda item: item[0])
+        for _, rp, rm, rl in matched:
+            if rp is not None:
+                upos_s = rp
+            if rm is not None:
+                morph_s = rm
+            if rl is not None:
+                lemma_override = rl
+        return upos_s, morph_s, lemma_override
+
+    if tag_s and tag_s in meta.tag_attr_rules:
+        rp, rm, rl = meta.tag_attr_rules[tag_s]
+        upos_s = rp if rp is not None else upos_s
+        morph_s = rm if rm is not None else morph_s
+        lemma_override = rl if rl is not None else lemma_override
+    if tag_s and (tag_s, lower) in meta.tag_lower_attr_rules:
+        rp, rm, rl = meta.tag_lower_attr_rules[(tag_s, lower)]
+        upos_s = rp if rp is not None else upos_s
+        morph_s = rm if rm is not None else morph_s
+        lemma_override = rl if rl is not None else lemma_override
+    if lower in meta.lower_attr_rules:
+        rp, rm, rl = meta.lower_attr_rules[lower]
+        upos_s = rp if rp is not None else upos_s
+        morph_s = rm if rm is not None else morph_s
+        lemma_override = rl if rl is not None else lemma_override
+    return upos_s, morph_s, lemma_override
 
 
 def _build_spanish_rule_lemma_fn(lem: Any) -> Callable[[str, str, str, bool], str]:
-    cache: dict[tuple[str, str, str, bool], str] = {}
     passthrough = frozenset(
         {"adp", "cconj", "intj", "part", "propn", "punct", "sconj", "sym", "x"}
     )
     exc_table = lem.lookups.get_table("lemma_exc", {})
     index_table = lem.lookups.get_table("lemma_index", {})
 
+    @functools.lru_cache(maxsize=65536)
     def _fn(text: str, upos: str, morph_str: str, is_sent_start: bool) -> str:
-        key = (text, upos, morph_str, is_sent_start)
-        hit = cache.get(key)
-        if hit is not None:
-            return hit
         pos = upos.lower()
         if pos in ("", "eol", "space"):
-            res = text.lower()
-        elif pos in passthrough:
-            res = text.lower() if (is_sent_start and pos != "propn") else text
-        else:
-            lower = text.lower()
-            exc = exc_table.get(pos, {}).get(lower)
-            if exc is not None:
-                res = exc[0] if exc else lower
-            else:
-                rule_pos = "verb" if pos == "aux" else pos
-                features = set(morph_str.split("|")) if morph_str else set()
-                rule = lem.select_rule(rule_pos, list(features))
-                index = index_table.get(rule_pos, [])
-                method = getattr(lem, "lemmatize_" + rule_pos, None)
-                if method is None:
-                    res = lower
-                else:
-                    lemmas = method(lower, features, rule, index)
-                    res = lemmas[0] if lemmas else lower
-        cache[key] = res
-        return res
+            return text.lower()
+        if pos in passthrough:
+            return text.lower() if (is_sent_start and pos != "propn") else text
+        lower = text.lower()
+        exc = exc_table.get(pos, {}).get(lower)
+        if exc is not None:
+            return exc[0] if exc else lower
+        rule_pos = "verb" if pos == "aux" else pos
+        features = set(morph_str.split("|")) if morph_str else set()
+        rule = lem.select_rule(rule_pos, list(features))
+        index = index_table.get(rule_pos, [])
+        method = getattr(lem, "lemmatize_" + rule_pos, None)
+        if method is None:
+            return lower
+        lemmas = method(lower, features, rule, index)
+        return lemmas[0] if lemmas else lower
 
     return _fn
 
@@ -801,11 +868,17 @@ def extract_spacy_sm_weights(
     tag_attr_rules: dict[str, tuple[str | None, str | None, str | None]] = {}
     tag_lower_attr_rules: dict[tuple[str, str], tuple[str | None, str | None, str | None]] = {}
     lower_attr_rules: dict[str, tuple[str | None, str | None, str | None]] = {}
+    attr_rule_entries: dict[
+        tuple[str | None, str | None], tuple[tuple[int, str | None, str | None, str | None], ...]
+    ] = {}
     if "attribute_ruler" in nlp.pipe_names:
         ar = nlp.get_pipe("attribute_ruler")
-        tag_attr_rules, tag_lower_attr_rules, lower_attr_rules = _extract_single_token_attr_rules(
-            ar
-        )
+        (
+            tag_attr_rules,
+            tag_lower_attr_rules,
+            lower_attr_rules,
+            attr_rule_entries,
+        ) = _extract_single_token_attr_rules(ar)
 
     return SpacySmWeights(
         model_name=model_name,
@@ -842,6 +915,7 @@ def extract_spacy_sm_weights(
         tag_attr_rules=tag_attr_rules,
         tag_lower_attr_rules=tag_lower_attr_rules,
         lower_attr_rules=lower_attr_rules,
+        attr_rule_entries=attr_rule_entries,
         rule_lemmatizer_tables=rule_lemmatizer_tables,
         rule_lemma_fn=rule_lemma_fn,
     )
@@ -942,6 +1016,19 @@ if _TORCH_AVAILABLE:
             self.backbone_dtype = backbone_dtype
             self.head_dtype = resolved_head_dtype
 
+            if len(weights.embed_tables) != self.n_cols:
+                raise ValueError(
+                    f"embed_tables length ({len(weights.embed_tables)}) must match "
+                    f"table_rows ({self.n_cols})"
+                )
+            for col, (tbl, n_rows) in enumerate(
+                zip(weights.embed_tables, weights.table_rows, strict=True)
+            ):
+                if tbl.shape[0] != n_rows:
+                    raise ValueError(
+                        f"embed_tables[{col}] rows ({tbl.shape[0]}) != table_rows[{col}] ({n_rows})"
+                    )
+
             # Single concatenated embedding matrix for one-kernel gather.
             offsets: list[int] = []
             running = 0
@@ -1003,7 +1090,13 @@ if _TORCH_AVAILABLE:
 
             self.morph_head: nn.Linear | None = None
             if weights.morph_w is not None and weights.morph_b is not None:
-                self.morph_head = nn.Linear(self.width, weights.morph_w.shape[0], bias=True)
+                n_morph = int(weights.morph_w.shape[0])
+                if len(weights.morph_pos) != n_morph or len(weights.morph_feats) != n_morph:
+                    raise ValueError(
+                        f"morph label lengths ({len(weights.morph_pos)}, "
+                        f"{len(weights.morph_feats)}) must match head rows ({n_morph})"
+                    )
+                self.morph_head = nn.Linear(self.width, n_morph, bias=True)
                 with torch.no_grad():
                     self.morph_head.weight.copy_(torch.from_numpy(weights.morph_w))
                     self.morph_head.bias.copy_(torch.from_numpy(weights.morph_b))
@@ -1011,7 +1104,13 @@ if _TORCH_AVAILABLE:
 
             self.tag_head: nn.Linear | None = None
             if weights.tag_w is not None and weights.tag_b is not None:
-                self.tag_head = nn.Linear(self.width, weights.tag_w.shape[0], bias=True)
+                n_tag = int(weights.tag_w.shape[0])
+                if len(weights.tag_labels) != n_tag:
+                    raise ValueError(
+                        f"tag_labels length ({len(weights.tag_labels)}) must match "
+                        f"head rows ({n_tag})"
+                    )
+                self.tag_head = nn.Linear(self.width, n_tag, bias=True)
                 with torch.no_grad():
                     self.tag_head.weight.copy_(torch.from_numpy(weights.tag_w))
                     self.tag_head.bias.copy_(torch.from_numpy(weights.tag_b))
@@ -1019,7 +1118,13 @@ if _TORCH_AVAILABLE:
 
             self.lem_head: nn.Linear | None = None
             if weights.lem_w is not None and weights.lem_b is not None:
-                self.lem_head = nn.Linear(self.width, weights.lem_w.shape[0], bias=True)
+                n_lem = int(weights.lem_w.shape[0])
+                if len(weights.lem_labels) != n_lem:
+                    raise ValueError(
+                        f"lem_labels length ({len(weights.lem_labels)}) must match "
+                        f"head rows ({n_lem})"
+                    )
+                self.lem_head = nn.Linear(self.width, n_lem, bias=True)
                 with torch.no_grad():
                     self.lem_head.weight.copy_(torch.from_numpy(weights.lem_w))
                     self.lem_head.bias.copy_(torch.from_numpy(weights.lem_b))
@@ -1060,6 +1165,12 @@ if _TORCH_AVAILABLE:
             bsz, seqlen, _, n_hashes = bucket_indices.shape
             if n_hashes != 4:
                 raise ValueError(f"expected 4 hashes per feature, got {n_hashes}")
+            if seqlen == 0:
+                return torch.empty(
+                    (bsz, 0, self.width),
+                    device=self.embed_table.device,
+                    dtype=self.embed_table.dtype,
+                )
 
             idx = bucket_indices.to(dtype=torch.long)
             if not indices_are_offset:
@@ -1104,16 +1215,18 @@ if _TORCH_AVAILABLE:
         ) -> dict[str, torch.Tensor]:
             """Return head logit tensors for ``morph``, ``tag``, and ``lem`` when present."""
             h = self.encode(bucket_indices, mask, indices_are_offset=indices_are_offset)
-            h_head = h if h.dtype == self.head_dtype else h.to(self.head_dtype)
             out: dict[str, torch.Tensor] = {}
             if return_hidden:
                 out["hidden"] = h
             if self.morph_head is not None:
-                out["morph"] = self.morph_head(h_head)
+                m_dt = self.morph_head.weight.dtype
+                out["morph"] = self.morph_head(h if h.dtype == m_dt else h.to(m_dt))
             if self.tag_head is not None:
-                out["tag"] = self.tag_head(h_head)
+                t_dt = self.tag_head.weight.dtype
+                out["tag"] = self.tag_head(h if h.dtype == t_dt else h.to(t_dt))
             if self.lem_head is not None:
-                out["lem"] = self.lem_head(h_head)
+                l_dt = self.lem_head.weight.dtype
+                out["lem"] = self.lem_head(h if h.dtype == l_dt else h.to(l_dt))
             return out
 
         @torch.inference_mode()
@@ -1126,14 +1239,28 @@ if _TORCH_AVAILABLE:
         ) -> dict[str, torch.Tensor]:
             """Run inference and return ``int32`` argmax class indices (minimal D2H traffic)."""
             h = self.encode(bucket_indices, mask, indices_are_offset=indices_are_offset)
-            h_head = h if h.dtype == self.head_dtype else h.to(self.head_dtype)
             out: dict[str, torch.Tensor] = {}
             if self.morph_head is not None:
-                out["morph"] = self.morph_head(h_head).argmax(dim=-1).to(torch.int32)
+                m_dt = self.morph_head.weight.dtype
+                out["morph"] = (
+                    self.morph_head(h if h.dtype == m_dt else h.to(m_dt))
+                    .argmax(dim=-1)
+                    .to(torch.int32)
+                )
             if self.tag_head is not None:
-                out["tag"] = self.tag_head(h_head).argmax(dim=-1).to(torch.int32)
+                t_dt = self.tag_head.weight.dtype
+                out["tag"] = (
+                    self.tag_head(h if h.dtype == t_dt else h.to(t_dt))
+                    .argmax(dim=-1)
+                    .to(torch.int32)
+                )
             if self.lem_head is not None:
-                out["lem"] = self.lem_head(h_head).argmax(dim=-1).to(torch.int32)
+                l_dt = self.lem_head.weight.dtype
+                out["lem"] = (
+                    self.lem_head(h if h.dtype == l_dt else h.to(l_dt))
+                    .argmax(dim=-1)
+                    .to(torch.int32)
+                )
             return out
 
         def _decode_lemma(
@@ -1153,14 +1280,19 @@ if _TORCH_AVAILABLE:
                 applied = apply_edit_tree(meta.edit_trees, tree_id, text)
                 if applied is not None:
                     return applied
-                if meta.lem_backoff == "lower":
+                if (meta.lem_backoff or "").lower() == "lower":
                     return text.lower()
                 return text
             if meta.rule_lemma_fn is not None:
                 return meta.rule_lemma_fn(text, upos, morph_str, is_sent_start)
-            if meta.rule_lemmatizer_tables is not None and meta.lang == "en":
-                return apply_english_rule_lemmatizer(
-                    meta.rule_lemmatizer_tables, text, upos, morph_str
+            if meta.rule_lemmatizer_tables is not None:
+                if meta.lang == "en":
+                    return apply_english_rule_lemmatizer(
+                        meta.rule_lemmatizer_tables, text, upos, morph_str
+                    )
+                raise NotImplementedError(
+                    f"Rule-based lemmatizer for language {meta.lang!r} is not supported; "
+                    "attach rule_lemma_fn or use an EditTreeLemmatizer pipeline."
                 )
             return text.lower()
 
@@ -1186,6 +1318,8 @@ if _TORCH_AVAILABLE:
                 sort_by_length: Sort sentences by length before batching to minimize padding,
                     then restore original order.
             """
+            if batch_size <= 0:
+                raise ValueError(f"batch_size must be positive, got {batch_size}")
             n_sents = len(sentences)
             if n_sents == 0:
                 return []
@@ -1264,31 +1398,17 @@ if _TORCH_AVAILABLE:
                         if tag_np is not None:
                             tag_out.append(tag_s)
 
-                        lemma_override: str | None = None
                         if morph_np is not None:
                             mid = int(morph_np[b, t])
                             upos_s = meta.morph_pos[mid]
                             morph_s = meta.morph_feats[mid]
                         else:
-                            lower = text.lower()
-                            r_pos: str | None = None
-                            r_morph: str | None = None
-                            r_lem: str | None = None
-                            if tag_s in meta.tag_attr_rules:
-                                r_pos, r_morph, r_lem = meta.tag_attr_rules[tag_s]
-                            if (tag_s, lower) in meta.tag_lower_attr_rules:
-                                lp, lm, ll = meta.tag_lower_attr_rules[(tag_s, lower)]
-                                r_pos = lp if lp is not None else r_pos
-                                r_morph = lm if lm is not None else r_morph
-                                r_lem = ll if ll is not None else r_lem
-                            if lower in meta.lower_attr_rules:
-                                lp, lm, ll = meta.lower_attr_rules[lower]
-                                r_pos = lp if lp is not None else r_pos
-                                r_morph = lm if lm is not None else r_morph
-                                r_lem = ll if ll is not None else r_lem
-                            upos_s = r_pos if r_pos is not None else ""
-                            morph_s = r_morph if r_morph is not None else ""
-                            lemma_override = r_lem
+                            upos_s = ""
+                            morph_s = ""
+
+                        upos_s, morph_s, lemma_override = _apply_attr_rules(
+                            meta, tag_s, text.lower(), upos_s, morph_s
+                        )
 
                         lem_cls = int(lem_np[b, t]) if lem_np is not None else None
                         lemma_s = self._decode_lemma(

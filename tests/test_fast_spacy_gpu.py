@@ -6,7 +6,7 @@ import pytest
 
 np = pytest.importorskip("numpy")
 
-from pangloss_transformer.fast_parse import (
+from pangloss_transformer.fast_parse import (  # noqa: E402
     DEFAULT_HASH_SEEDS,
     DEFAULT_TABLE_ROWS,
     FastSpacyExactGPU,
@@ -19,8 +19,10 @@ from pangloss_transformer.fast_parse import (
     murmurhash64a,
     word_shape,
 )
-from pangloss_transformer.fast_parse.spacy_exact_gpu import (
+from pangloss_transformer.fast_parse.spacy_exact_gpu import (  # noqa: E402
     _TORCH_AVAILABLE,
+    _apply_attr_rules,
+    _extract_single_token_attr_rules,
     apply_english_rule_lemmatizer,
     hash_string,
 )
@@ -111,6 +113,9 @@ def test_extract_token_features_pure_python_and_errors() -> None:
     assert int(feats[0, 5]) == 0
     assert int(feats[1, 5]) == 1
     assert int(feats[2, 4]) == 1
+
+    empty_tok_feats = extract_token_features([""])
+    assert int(empty_tok_feats[0, 0]) == 0
 
     with pytest.raises(TypeError, match="sequence of token strings"):
         extract_token_features("not a list")
@@ -236,7 +241,6 @@ def test_fast_spacy_gpu_conv1d_matches_explicit_expand_window() -> None:
     out = model(idx_t, return_hidden=True)
 
     # Independent NumPy reference implementing Thinc's expand_window + maxout + layernorm.
-    h = np.zeros((4, w.width), dtype=np.float32)
     parts = []
     for col in range(len(w.table_rows)):
         e = w.embed_tables[col][idx[:, col, :]].sum(axis=1)
@@ -292,6 +296,97 @@ def test_fast_spacy_gpu_padding_invariance_and_invalid_shapes() -> None:
         model(torch.zeros((2, 3, 6), dtype=torch.int32))
     with pytest.raises(ValueError, match="expected 4 hashes"):
         model(torch.zeros((2, 3, 6, 2), dtype=torch.int32))
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        model.annotate_tokens_batch([["a"]], batch_size=0)
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        model.annotate_tokens_batch([["a"]], batch_size=-1)
+
+    # Empty sequence length with seq_pad == 0 should return cleanly without Conv1d error.
+    empty_out = model(torch.zeros((2, 0, 6, 4), dtype=torch.int32), return_hidden=True)
+    assert empty_out["hidden"].shape == (2, 0, w.width)
+    assert empty_out["morph"].shape == (2, 0, 5)
+
+
+def test_fast_spacy_gpu_seq_pad_dtype_cast_and_validations() -> None:
+    torch = pytest.importorskip("torch")
+    w = _make_synthetic_weights(width=8, pieces=3, depth=4)
+    w.seq_pad = 4
+    model = FastSpacyExactGPU(w, device="cpu", dtype=torch.float32)
+
+    feats = extract_token_features(["Die", "Katze", "schläft"])
+    idx = hash_features_to_indices(feats, w.hash_seeds, w.table_rows)
+
+    unpadded = model(torch.from_numpy(idx).unsqueeze(0), return_hidden=True)["hidden"][0]
+    padded = np.ones((1, 10, 6, 4), dtype=np.int32)
+    padded[0, :3] = idx
+    mask = torch.tensor([[True, True, True, False, False, False, False, False, False, False]])
+    out_pad = model(torch.from_numpy(padded), mask=mask, return_hidden=True)["hidden"][0]
+    assert torch.allclose(unpadded, out_pad[:3], atol=1e-5)
+    assert torch.all(out_pad[3:] == 0)
+
+    # Calling .to(new_dtype) must not hit stale head_dtype mismatch.
+    model.to(torch.float64)
+    out64 = model(torch.from_numpy(idx).unsqueeze(0))
+    assert out64["morph"].dtype == torch.float64
+    ids64 = model.predict_ids(torch.from_numpy(idx).unsqueeze(0))
+    assert ids64["morph"].dtype == torch.int32
+
+    # Unsupported rule-based lemmatizer language must raise instead of silently lowercasing.
+    w_bad_rule = _make_synthetic_weights()
+    w_bad_rule.lang = "fr"
+    w_bad_rule.edit_trees = None
+    w_bad_rule.rule_lemmatizer_tables = {"lang": "fr", "lemma_rules": {}}
+    model_bad = FastSpacyExactGPU(w_bad_rule, device="cpu", dtype=torch.float32)
+    with pytest.raises(NotImplementedError, match="not supported"):
+        model_bad.annotate_tokens_batch([["Bonjour"]])
+
+    # Label / table row validation errors.
+    w_bad_rows = _make_synthetic_weights()
+    w_bad_rows.table_rows = (15, 12, 12, 12, 4, 4)
+    with pytest.raises(ValueError, match="embed_tables\\[0\\] rows"):
+        FastSpacyExactGPU(w_bad_rows, device="cpu", dtype=torch.float32)
+
+    w_bad_lbl = _make_synthetic_weights()
+    w_bad_lbl.morph_pos = ("NOUN",)
+    with pytest.raises(ValueError, match="morph label lengths"):
+        FastSpacyExactGPU(w_bad_lbl, device="cpu", dtype=torch.float32)
+
+    w_bad_lem = _make_synthetic_weights()
+    w_bad_lem.lem_labels = (0,)
+    with pytest.raises(ValueError, match="lem_labels length"):
+        FastSpacyExactGPU(w_bad_lem, device="cpu", dtype=torch.float32)
+
+
+def test_attribute_ruler_preserves_pattern_order() -> None:
+    class _FakeAR:
+        patterns = [
+            {"patterns": [[{"TAG": "NN", "LOWER": "foo"}]], "attrs": {"POS": "NOUN"}},
+            {"patterns": [[{"LOWER": "foo"}]], "attrs": {"POS": "X", "LEMMA": "bar"}},
+        ]
+
+    t_r, tl_r, l_r, entries = _extract_single_token_attr_rules(_FakeAR())
+    w = _make_synthetic_weights()
+    w.tag_attr_rules = t_r
+    w.tag_lower_attr_rules = tl_r
+    w.lower_attr_rules = l_r
+    w.attr_rule_entries = entries
+    pos, morph, lem = _apply_attr_rules(w, "NN", "foo", "VERB", "Mood=Ind")
+    # Later LOWER rule overrides earlier (TAG, LOWER) rule in definition order.
+    assert pos == "X"
+    assert morph == "Mood=Ind"
+    assert lem == "bar"
+
+    # Reversed order: later (TAG, LOWER) rule overrides earlier LOWER rule.
+    _FakeAR.patterns = list(reversed(_FakeAR.patterns))
+    t_r, tl_r, l_r, entries = _extract_single_token_attr_rules(_FakeAR())
+    w.tag_attr_rules = t_r
+    w.tag_lower_attr_rules = tl_r
+    w.lower_attr_rules = l_r
+    w.attr_rule_entries = entries
+    pos, morph, lem = _apply_attr_rules(w, "NN", "foo", "VERB", "Mood=Ind")
+    assert pos == "NOUN"
+    assert morph == "Mood=Ind"
+    assert lem == "bar"
 
 
 # ---------------------------------------------------------------------------
@@ -338,9 +433,8 @@ def test_spacy_hash_and_prediction_parity_fp32(
     model_name: str, sentences: list[str]
 ) -> None:
     torch = pytest.importorskip("torch")
-    import thinc.backends.numpy_ops as nops
-
     nlp = _load_spacy_or_skip(model_name)
+    nops = pytest.importorskip("thinc.backends.numpy_ops")
     weights = extract_spacy_sm_weights(nlp)
     model = FastSpacyExactGPU(weights, device="cpu", dtype=torch.float32)
     ops = nops.NumpyOps()
