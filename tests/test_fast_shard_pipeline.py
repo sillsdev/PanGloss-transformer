@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import types
 from collections.abc import Sequence
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -14,10 +16,13 @@ np = pytest.importorskip("numpy")
 
 from pangloss_transformer import cli  # noqa: E402
 from pangloss_transformer.corpus.manifest import compute_file_sha256  # noqa: E402
-from pangloss_transformer.corpus.registry import CorpusConfigError  # noqa: E402
+from pangloss_transformer.corpus.registry import CorpusConfigError, ExcludePolicy  # noqa: E402
 from pangloss_transformer.fast_parse.pipeline import (  # noqa: E402
     ROOT_SPECIAL_TOKENS,
     ROOT_UNK_ID,
+    AnnotatedLangData,
+    _annotate_with_spacy_gpu,
+    _pack_shard_tensors,
     build_morph_lookup,
     build_upos_lookup,
     build_uv2_shards,
@@ -27,6 +32,11 @@ from pangloss_transformer.fast_parse.pipeline import (  # noqa: E402
     validate_shard_languages,
 )
 from pangloss_transformer.fast_parse.rust_frontend import read_safetensors_pure  # noqa: E402
+from pangloss_transformer.fast_parse.spacy_exact_gpu import (  # noqa: E402
+    DEFAULT_HASH_COLUMNS,
+    DEFAULT_HASH_SEEDS,
+    DEFAULT_TABLE_ROWS,
+)
 from pangloss_transformer.schema.pangloss_u_v2 import (  # noqa: E402
     UFEAT_V2_DIM,
     UORD_VOCAB_SIZE,
@@ -470,3 +480,342 @@ def test_cli_fast_shard_dry_run_and_guardrail(
     )
     assert rc_bad_kv == 2
     assert "LANG=VALUE" in capsys.readouterr().err
+
+    rc_empty_out = cli.main(
+        [
+            "fast-shard",
+            "--input",
+            f"en={en_file}",
+            "--out-dir",
+            "   ",
+            "--dry-run",
+        ]
+    )
+    assert rc_empty_out == 2
+    assert "--out-dir" in capsys.readouterr().err
+
+
+def test_cli_sanitized_cmd_includes_spacy_model(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    en_file = tmp_path / "en.txt"
+    en_file.write_text("Hello world.\n", encoding="utf-8")
+    captured: dict[str, object] = {}
+
+    import pangloss_transformer.fast_parse.pipeline as pipe_mod
+
+    real_build = pipe_mod.build_uv2_shards
+
+    def _spy(*args: object, **kwargs: object) -> object:
+        captured["command"] = kwargs.get("command")
+        return real_build(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(pipe_mod, "build_uv2_shards", _spy)
+    rc = cli.main(
+        [
+            "fast-shard",
+            "--input",
+            f"en={en_file}",
+            "--spacy-model",
+            "en=en_core_web_sm",
+            "--out-dir",
+            str(tmp_path / "out"),
+            "--dry-run",
+        ]
+    )
+    assert rc == 0
+    cmd = list(captured["command"])  # type: ignore[arg-type]
+    assert "--spacy-model" in cmd
+    assert "en=en_core_web_sm" in cmd
+
+
+def test_upos_lookup_restricts_to_upos_17_set() -> None:
+    labels = ["PAD", "UNK", "BOS", "EOS", "NOUN", "VERB", "punct", "UNKNOWN"]
+    got = build_upos_lookup(labels)
+    unk = UPOS_TO_ID["UNK"]
+    assert got.tolist() == [
+        unk,
+        unk,
+        unk,
+        unk,
+        UPOS_TO_ID["NOUN"],
+        UPOS_TO_ID["VERB"],
+        UPOS_TO_ID["PUNCT"],
+        unk,
+    ]
+
+
+def test_additive_exclude_policy_preserves_default_blocks(tmp_path: Path) -> None:
+    extra_yaml = tmp_path / "extra_exclude.yaml"
+    extra_yaml.write_text(
+        "version: 1\n"
+        "excluded_families:\n"
+        "  custom:\n"
+        "    - eus\n"
+        "blocked_licenses:\n"
+        "  - custom-bad\n"
+        "blocked_corpus_ids:\n"
+        "  - custom-corpus\n",
+        encoding="utf-8",
+    )
+    merged = resolve_default_exclude_policy(extra_yaml)
+    assert merged.is_language_excluded("eus")
+    for target in ("swh", "tur", "tam", "ceb"):
+        assert merged.is_language_excluded(target)
+
+    # Explicit ExcludePolicy passed to build_uv2_shards is also merged with defaults.
+    weak_policy = ExcludePolicy(
+        excluded_families=("custom",),
+        excluded_languages=frozenset({"eus"}),
+        family_languages={"custom": ("eus",)},
+        blocked_licenses=(),
+        blocked_corpus_ids=(),
+    )
+    en_file = tmp_path / "en.txt"
+    bad_file = tmp_path / "swh.txt"
+    en_file.write_text("Hello world.\n", encoding="utf-8")
+    bad_file.write_text("Habari dunia.\n", encoding="utf-8")
+    with pytest.raises(CorpusConfigError, match="forbidden"):
+        build_uv2_shards(
+            {"en": en_file, "swh": bad_file},
+            tmp_path / "out",
+            exclude_policy=weak_policy,
+            dry_run=True,
+        )
+
+
+def test_license_validation_and_manifest_metadata(tmp_path: Path) -> None:
+    en_file = tmp_path / "en.txt"
+    de_file = tmp_path / "de.txt"
+    en_file.write_text("Cat runs fast .\n", encoding="utf-8")
+    de_file.write_text("Hund rennt schnell .\n", encoding="utf-8")
+
+    # Permissive license accepted and written to manifest.
+    res = build_uv2_shards(
+        {"en": en_file, "de": de_file},
+        tmp_path / "out_ok",
+        n_shards=2,
+        license="CC-BY-4.0",
+        use_rust=False,
+        annotator=_mock_annotator,
+    )
+    assert res.manifest["licenses"] == {"de": "CC-BY-4.0", "en": "CC-BY-4.0"}
+    assert res.manifest["inputs"]["en"]["license"] == "CC-BY-4.0"
+    assert res.manifest["config"]["allow_share_alike"] is False
+
+    # NC license strictly blocked.
+    with pytest.raises(CorpusConfigError):
+        build_uv2_shards(
+            {"en": en_file},
+            tmp_path / "out_nc",
+            license="CC-BY-NC-4.0",
+            dry_run=True,
+        )
+
+    # ShareAlike blocked by default, allowed when opted in.
+    with pytest.raises(CorpusConfigError, match="ShareAlike"):
+        build_uv2_shards(
+            {"en": en_file},
+            tmp_path / "out_sa_bad",
+            licenses={"en": "CC-BY-SA-4.0"},
+            dry_run=True,
+        )
+    res_sa = build_uv2_shards(
+        {"en": en_file},
+        tmp_path / "out_sa_ok",
+        licenses={"en": "CC-BY-SA-4.0"},
+        allow_share_alike=True,
+        dry_run=True,
+    )
+    assert res_sa.manifest["licenses"] == {"en": "CC-BY-SA-4.0"}
+    assert res_sa.manifest["config"]["allow_share_alike"] is True
+
+    # Unknown language in licenses mapping fails loudly.
+    with pytest.raises(ValueError, match="unknown language"):
+        build_uv2_shards(
+            {"en": en_file},
+            tmp_path / "out_unknown",
+            licenses={"fr": "CC0-1.0"},
+            dry_run=True,
+        )
+
+
+def test_atomic_staging_cleans_stale_shards_and_preserves_on_failure(tmp_path: Path) -> None:
+    en_file = tmp_path / "en.txt"
+    en_file.write_text("\n".join(f"Cat runs {i} ." for i in range(6)) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    # Initial 4-shard build plus a stray file.
+    build_uv2_shards(
+        {"en": en_file},
+        out_dir,
+        n_shards=4,
+        use_rust=False,
+        annotator=_mock_annotator,
+    )
+    (out_dir / "stale.txt").write_text("leftover", encoding="utf-8")
+    assert (out_dir / "shard_0003.safetensors").is_file()
+
+    # Re-run with fewer shards removes stale shard_0002, shard_0003, and stale.txt.
+    res = build_uv2_shards(
+        {"en": en_file},
+        out_dir,
+        n_shards=2,
+        use_rust=False,
+        annotator=_mock_annotator,
+    )
+    present = sorted(p.name for p in out_dir.iterdir())
+    assert present == [
+        "manifest.json",
+        "root_vocab.json",
+        "shard_0000.safetensors",
+        "shard_0001.safetensors",
+    ]
+    assert len(res.shard_paths) == 2
+
+    # Failing run leaves existing out_dir untouched and removes temp staging dir.
+    before_manifest = (out_dir / "manifest.json").read_bytes()
+
+    def _boom(lang: str, sents: Sequence[Sequence[str]]) -> list[dict[str, list[str]]]:
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        build_uv2_shards(
+            {"en": en_file},
+            out_dir,
+            n_shards=2,
+            use_rust=False,
+            annotator=_boom,
+        )
+    assert (out_dir / "manifest.json").read_bytes() == before_manifest
+    leftover_tmps = [p.name for p in tmp_path.iterdir() if ".tmp." in p.name or ".bak." in p.name]
+    assert leftover_tmps == []
+
+
+def test_reserved_special_lemmas_map_to_unk_in_pack() -> None:
+    lemmas = [*ROOT_SPECIAL_TOKENS, "cat"]
+    data = AnnotatedLangData(
+        lang="en",
+        lang_id=0,
+        lemmas=lemmas,
+        upos_ids=np.full(len(lemmas), UPOS_TO_ID["NOUN"], dtype=np.int32),
+        ufeat_ids=np.empty(0, dtype=np.uint8),
+        ufeat_offsets=np.zeros(len(lemmas) + 1, dtype=np.int64),
+        sent_offsets=np.array([0, len(lemmas)], dtype=np.int64),
+    )
+    # Even if a caller supplies a custom vocab containing reserved specials, guard maps to UNK.
+    custom_vocab = {tok: i for i, tok in enumerate(ROOT_SPECIAL_TOKENS)}
+    custom_vocab["cat"] = 6
+    tensors, _, _ = _pack_shard_tensors([("en", 0)], {"en": data}, custom_vocab)
+    assert tensors["root_ids"].tolist() == [ROOT_UNK_ID] * len(ROOT_SPECIAL_TOKENS) + [6]
+
+
+def test_vectorized_attr_overrides_in_spacy_gpu_annotator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeTensor:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = np.asarray(arr)
+
+        def to(self, device: object = None, non_blocking: bool = False) -> _FakeTensor:
+            return self
+
+        def cpu(self) -> _FakeTensor:
+            return self
+
+        def numpy(self) -> np.ndarray:
+            return self.arr
+
+    fake_torch = types.ModuleType("torch")
+    fake_torch.inference_mode = lambda: nullcontext()  # type: ignore[attr-defined]
+    fake_torch.from_numpy = lambda arr: _FakeTensor(arr)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    meta = types.SimpleNamespace(
+        morph_pos=("NOUN", "PROPN"),
+        morph_feats=("Number=Sing", f"Case=Nom|Guid={_FAKE_GUID}"),
+        tag_labels=("NN", "VB"),
+        attr_rule_entries={
+            ("NN", "special"): ((0, "VERB", "Tense=Past|Number=Plur|Person=3", None),),
+        },
+        tag_attr_rules={},
+        tag_lower_attr_rules={},
+        lower_attr_rules={},
+        lexeme_norm={},
+        symbol_ids={},
+    )
+
+    class _FakeModel:
+        weights_meta = meta
+        embed_table = types.SimpleNamespace(device="cpu")
+        n_cols = len(DEFAULT_HASH_COLUMNS)
+        hash_columns = DEFAULT_HASH_COLUMNS
+        hash_seeds = DEFAULT_HASH_SEEDS
+        table_rows = DEFAULT_TABLE_ROWS
+
+        def predict_ids(
+            self,
+            idx_t: _FakeTensor,
+            mask_t: _FakeTensor,
+            *,
+            indices_are_offset: bool = False,
+        ) -> dict[str, _FakeTensor]:
+            bsz, seqlen = mask_t.arr.shape
+            morph = np.zeros((bsz, seqlen), dtype=np.int32)
+            tag = np.zeros((bsz, seqlen), dtype=np.int32)
+            return {"morph": _FakeTensor(morph), "tag": _FakeTensor(tag)}
+
+        def _decode_lemma(
+            self,
+            text: str,
+            upos: str,
+            morph_str: str,
+            lem_cls: int | None,
+            lemma_override: str | None,
+            is_sent_start: bool,
+        ) -> str:
+            return text.lower()
+
+    res = _annotate_with_spacy_gpu(
+        "en",
+        0,
+        [["cat", "special", "dog"]],
+        precomputed_indices=None,
+        whitespace_after=None,
+        model=_FakeModel(),
+        batch_size=8,
+    )
+    assert res.upos_ids.tolist() == [UPOS_TO_ID["NOUN"], UPOS_TO_ID["VERB"], UPOS_TO_ID["NOUN"]]
+    expected_cat = ud_feats_to_ufeat_ids("Number=Sing", upos="NOUN")
+    expected_spec = ud_feats_to_ufeat_ids("Tense=Past|Number=Plur|Person=3", upos="VERB")
+    assert tuple(int(x) for x in res.ufeat_ids[res.ufeat_offsets[0] : res.ufeat_offsets[1]]) == (
+        expected_cat
+    )
+    assert tuple(int(x) for x in res.ufeat_ids[res.ufeat_offsets[1] : res.ufeat_offsets[2]]) == (
+        expected_spec
+    )
+    assert tuple(int(x) for x in res.ufeat_ids[res.ufeat_offsets[2] : res.ufeat_offsets[3]]) == (
+        expected_cat
+    )
+    # Base morph_feats contains 1 GUID once; must not be double-counted on override rebuild.
+    assert res.skipped_guids == 1
+
+
+def test_interleave_edge_cases() -> None:
+    # alpha=0.0 with 3 unequal languages gives uniform 1/3 probabilities.
+    p3 = compute_temperature_probs({"en": 1000, "de": 100, "fi": 10}, alpha=0.0)
+    for v in p3.values():
+        assert v == pytest.approx(1.0 / 3.0, abs=1e-9)
+
+    # Single language preserves count across shards.
+    single = interleave_language_sentences({"en": 7}, n_shards=3, alpha=0.5, seed=5)
+    assert sorted(len(s) for s in single) == [2, 2, 3]
+    assert sorted(idx for s in single for _, idx in s) == list(range(7))
+
+    # n_shards > n_sents produces valid empty trailing/unassigned shards with diff <= 1.
+    sparse = interleave_language_sentences({"en": 2, "de": 1}, n_shards=6, alpha=1.0, seed=5)
+    sizes = [len(s) for s in sparse]
+    assert len(sparse) == 6
+    assert sum(sizes) == 3
+    assert max(sizes) - min(sizes) <= 1

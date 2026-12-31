@@ -23,7 +23,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import shutil
 import subprocess
 import tempfile
 from collections import Counter
@@ -38,7 +40,9 @@ from pangloss_transformer.corpus.manifest import compute_file_sha256, utc_now_is
 from pangloss_transformer.corpus.registry import (
     CorpusConfigError,
     ExcludePolicy,
+    is_license_allowed,
     load_exclude_policy,
+    merge_exclude_policies,
 )
 from pangloss_transformer.fast_parse.rust_frontend import (
     decode_token_strings,
@@ -58,6 +62,7 @@ from pangloss_transformer.fast_parse.spacy_exact_gpu import (
 from pangloss_transformer.schema.pangloss_u_v2 import (
     UFEAT_V2_DIM,
     UORD_VOCAB_SIZE,
+    UPOS_17_SET,
     UPOS_TO_ID,
     UPOS_VOCAB_SIZE,
     USLOT_VOCAB_SIZE,
@@ -81,6 +86,7 @@ ROOT_BOS_ID = 2
 ROOT_EOS_ID = 3
 ROOT_MASK_ID = 4
 ROOT_TOKEN_ID = 5
+_ROOT_SPECIAL_SET: frozenset[str] = frozenset(ROOT_SPECIAL_TOKENS)
 
 DEFAULT_SPACY_MODELS: dict[str, str] = {
     "en": "en_core_web_sm",
@@ -103,14 +109,54 @@ def _normalize_lang(code: str) -> str:
 
 
 def resolve_default_exclude_policy(exclude_path: str | Path | None = None) -> ExcludePolicy:
-    """Load the active ``ExcludePolicy`` from an explicit path or the repo default."""
-    if exclude_path is not None:
-        return load_exclude_policy(Path(exclude_path))
+    """Load the default ``ExcludePolicy``, merging any additive ``exclude_path``."""
     cwd_cand = DEFAULT_EXCLUDE_FILE
-    if cwd_cand.is_file():
-        return load_exclude_policy(cwd_cand)
-    repo_cand = Path(__file__).resolve().parents[3] / DEFAULT_EXCLUDE_FILE
-    return load_exclude_policy(repo_cand)
+    base_path = (
+        cwd_cand
+        if cwd_cand.is_file()
+        else Path(__file__).resolve().parents[3] / DEFAULT_EXCLUDE_FILE
+    )
+    base_policy = load_exclude_policy(base_path)
+    if exclude_path is None:
+        return base_policy
+    extra_policy = load_exclude_policy(Path(exclude_path))
+    return merge_exclude_policies(base_policy, extra_policy)
+
+
+def _validate_shard_licenses(
+    sorted_langs: Sequence[str],
+    policy: ExcludePolicy,
+    *,
+    default_license: str | None,
+    licenses: Mapping[str, str] | None,
+    allow_share_alike: bool,
+) -> dict[str, str]:
+    """Validate optional per-language or default corpus licenses against ``policy``."""
+    norm_licenses: dict[str, str] = {}
+    if licenses:
+        lang_set = set(sorted_langs)
+        for raw_lang, lic in licenses.items():
+            lang = _normalize_lang(str(raw_lang))
+            if lang not in lang_set:
+                raise ValueError(f"licenses mapping contains unknown language {raw_lang!r}.")
+            norm_licenses[lang] = str(lic).strip()
+
+    resolved: dict[str, str] = {}
+    for lang in sorted_langs:
+        lic_id = norm_licenses.get(lang)
+        if lic_id is None and default_license is not None:
+            lic_id = default_license.strip()
+        if lic_id is None:
+            continue
+        ok, reason = is_license_allowed(
+            lic_id,
+            policy,
+            allow_share_alike=allow_share_alike,
+        )
+        if not ok:
+            raise CorpusConfigError(f"Language {lang!r}: {reason}")
+        resolved[lang] = lic_id
+    return resolved
 
 
 def validate_shard_languages(
@@ -148,15 +194,20 @@ def validate_shard_languages(
 
 
 def build_upos_lookup(upos_labels: Sequence[str]) -> np.ndarray:
-    """Build an ``int32`` lookup table mapping tag indices to ``UPOS_TO_ID`` values."""
+    """Build an ``int32`` lookup table mapping tag indices to ``UPOS_TO_ID`` values.
+
+    Only the 17 canonical UD UPOS tags in ``UPOS_17_SET`` map to their tag IDs;
+    special tokens (``PAD``, ``BOS``, ``EOS``), unknown tags, and GUID strings
+    all map to ``UPOS_TO_ID["UNK"]``.
+    """
     unk_id = UPOS_TO_ID["UNK"]
     out = np.empty(len(upos_labels), dtype=np.int32)
     for i, label in enumerate(upos_labels):
         tag = (label or "").strip().upper()
-        if not tag or has_guid(tag):
+        if not tag or has_guid(tag) or tag not in UPOS_17_SET:
             out[i] = unk_id
         else:
-            out[i] = UPOS_TO_ID.get(tag, unk_id)
+            out[i] = UPOS_TO_ID[tag]
     return out
 
 
@@ -647,7 +698,7 @@ def _annotate_with_spacy_gpu(
         )
 
     meta = model.weights_meta
-    morph_table = build_morph_lookup(meta.morph_pos, meta.morph_feats)
+    base_n_cls = len(meta.morph_pos)
     has_attr_rules = bool(
         meta.attr_rule_entries
         or meta.tag_attr_rules
@@ -661,9 +712,10 @@ def _annotate_with_spacy_gpu(
 
     morph_cls_all = np.zeros(total_tokens, dtype=np.int32)
     lemmas_all: list[str] = [""] * total_tokens
-    attr_overrides: dict[int, tuple[int, tuple[int, ...], int]] = {}
-    ud_cache: dict[tuple[str, str], tuple[int, tuple[int, ...], int]] = {}
-    skipped_guids = morph_table.skipped_guids
+    extra_pos: list[str] = []
+    extra_feats: list[str] = []
+    override_cls_map: dict[tuple[str, str], int] = {}
+    lemma_skipped_guids = 0
 
     with torch.inference_mode():
         for start in range(0, n_sents, batch_size):
@@ -732,15 +784,16 @@ def _annotate_with_spacy_gpu(
                             meta, tag_s, text.lower(), orig_upos, orig_morph
                         )
                         if upos_s != orig_upos or morph_s != orig_morph:
+                            # Append unique override pairs as synthetic class IDs so mapping
+                            # stays a single vectorized lookup call over all tokens.
                             key = (upos_s, morph_s)
-                            cached = ud_cache.get(key)
-                            if cached is None:
-                                tok_uv2 = map_ud_to_uv2(upos_s, morph_s)
-                                fids = ud_feats_to_ufeat_ids(morph_s, upos=upos_s)
-                                cached = (tok_uv2.upos_id(), fids, tok_uv2.skipped_guids)
-                                ud_cache[key] = cached
-                            attr_overrides[gidx] = cached
-                            skipped_guids += cached[2]
+                            ov_cls = override_cls_map.get(key)
+                            if ov_cls is None:
+                                ov_cls = base_n_cls + len(extra_pos)
+                                override_cls_map[key] = ov_cls
+                                extra_pos.append(upos_s)
+                                extra_feats.append(morph_s)
+                            morph_cls_all[gidx] = ov_cls
 
                     lem_cls = int(lem_np[b, t]) if lem_np is not None else None
                     lemma_s = model._decode_lemma(
@@ -753,36 +806,21 @@ def _annotate_with_spacy_gpu(
                     )
                     if lemma_s and has_guid(lemma_s):
                         lemmas_all[gidx] = ""
-                        skipped_guids += 1
+                        lemma_skipped_guids += 1
                     else:
                         lemmas_all[gidx] = lemma_s.strip()
 
-    if meta.morph_pos:
+    if base_n_cls or extra_pos:
+        all_pos = [*meta.morph_pos, *extra_pos]
+        all_feats = [*meta.morph_feats, *extra_feats]
+        morph_table = build_morph_lookup(all_pos, all_feats)
         upos_ids, ufeat_ids, ufeat_offsets = morph_table.map_classes(morph_cls_all)
+        skipped_guids = morph_table.skipped_guids + lemma_skipped_guids
     else:
         upos_ids = np.full(total_tokens, UPOS_TO_ID["UNK"], dtype=np.int32)
         ufeat_ids = np.empty(0, dtype=np.uint8)
         ufeat_offsets = np.zeros(total_tokens + 1, dtype=np.int64)
-
-    if attr_overrides:
-        # Patch only the small subset of tokens altered by single-token attribute rules.
-        upos_ids = upos_ids.copy()
-        new_vals: list[int] = []
-        new_offsets = np.empty(total_tokens + 1, dtype=np.int64)
-        new_offsets[0] = 0
-        for gidx in range(total_tokens):
-            ov = attr_overrides.get(gidx)
-            if ov is not None:
-                upos_ids[gidx] = ov[0]
-                new_vals.extend(ov[1])
-            else:
-                f0 = int(ufeat_offsets[gidx])
-                f1 = int(ufeat_offsets[gidx + 1])
-                if f1 > f0:
-                    new_vals.extend(int(v) for v in ufeat_ids[f0:f1])
-            new_offsets[gidx + 1] = len(new_vals)
-        ufeat_ids = np.asarray(new_vals, dtype=np.uint8)
-        ufeat_offsets = new_offsets
+        skipped_guids = lemma_skipped_guids
 
     return AnnotatedLangData(
         lang=lang,
@@ -881,7 +919,10 @@ def _pack_shard_tensors(
             upos_ids[tok_cursor:next_tok] = d.upos_ids[t0:t1]
             for i in range(nt):
                 lemma = d.lemmas[t0 + i]
-                root_ids[tok_cursor + i] = root_vocab.get(lemma, ROOT_UNK_ID)
+                if not lemma or lemma in _ROOT_SPECIAL_SET:
+                    root_ids[tok_cursor + i] = ROOT_UNK_ID
+                else:
+                    root_ids[tok_cursor + i] = root_vocab.get(lemma, ROOT_UNK_ID)
             f0 = int(d.ufeat_offsets[t0])
             f1 = int(d.ufeat_offsets[t1])
             nf = f1 - f0
@@ -918,6 +959,9 @@ def build_uv2_shards(
     dry_run: bool = False,
     exclude_policy: ExcludePolicy | None = None,
     exclude_path: str | Path | None = None,
+    license: str | None = None,
+    licenses: Mapping[str, str] | None = None,
+    allow_share_alike: bool = False,
     spacy_models: Mapping[str, str] | None = None,
     rust_binary: str | Path | None = None,
     use_rust: bool = True,
@@ -926,6 +970,10 @@ def build_uv2_shards(
     command: Sequence[str] | None = None,
 ) -> ShardBuildResult:
     """Build deterministic temperature-balanced PanGloss-U v2 ``.safetensors`` shards.
+
+    Writes shards, ``root_vocab.json``, and ``manifest.json`` into an atomic
+    sibling staging directory before swapping into ``out_dir`` so failed runs
+    never leave partial output and re-runs never leave stale shard files.
 
     Args:
         inputs: Mapping of ``{lang_code: raw_text_path}``.
@@ -940,8 +988,11 @@ def build_uv2_shards(
         batch_size: Sentence batch size for ``FastSpacyExactGPU``.
         total_sents: Optional override for total interleaved sentences across shards.
         dry_run: Validate guardrails/inputs and return a plan manifest without writing files.
-        exclude_policy: Optional preloaded ``ExcludePolicy``.
-        exclude_path: Optional path to ``exclude-families.yaml``.
+        exclude_policy: Optional additive ``ExcludePolicy`` merged with the default policy.
+        exclude_path: Optional path to an additive ``exclude-families.yaml`` file.
+        license: Optional default SPDX/license identifier validated for all languages.
+        licenses: Optional per-language license identifiers validated against ``policy``.
+        allow_share_alike: Whether ShareAlike licenses are permitted when validating licenses.
         spacy_models: Optional mapping overriding default ``_sm`` model names per language.
         rust_binary: Optional explicit path to ``pg-fast-shard``.
         use_rust: Prefer ``pg-fast-shard`` when available; fall back to pure Python otherwise.
@@ -949,6 +1000,8 @@ def build_uv2_shards(
             instead of ``FastSpacyExactGPU`` (enables GPU-free CI tests).
         command: Optional CLI argument list recorded in ``manifest.json``.
     """
+    if not str(out_dir).strip():
+        raise ValueError("out_dir must not be empty.")
     if n_shards < 1:
         raise ValueError(f"n_shards must be >= 1, got {n_shards}")
     if not math.isfinite(alpha) or alpha < 0.0 or alpha > 1.0:
@@ -960,7 +1013,12 @@ def build_uv2_shards(
     if total_sents is not None and total_sents < 0:
         raise ValueError(f"total_sents must be >= 0, got {total_sents}")
 
-    policy = exclude_policy or resolve_default_exclude_policy(exclude_path)
+    base_policy = resolve_default_exclude_policy(exclude_path)
+    policy = (
+        base_policy
+        if exclude_policy is None
+        else merge_exclude_policies(base_policy, exclude_policy)
+    )
     validated_langs = validate_shard_languages(inputs.keys(), policy)
 
     norm_inputs: dict[str, Path] = {}
@@ -972,6 +1030,13 @@ def build_uv2_shards(
         norm_inputs[lang] = path
 
     sorted_langs = sorted(validated_langs)
+    resolved_licenses = _validate_shard_licenses(
+        sorted_langs,
+        policy,
+        default_license=license,
+        licenses=licenses,
+        allow_share_alike=allow_share_alike,
+    )
     lang_to_id = {lang: i for i, lang in enumerate(sorted_langs)}
     model_map = dict(DEFAULT_SPACY_MODELS)
     if spacy_models:
@@ -983,13 +1048,15 @@ def build_uv2_shards(
     frontend_name = "pg-fast-shard" if rust_exe is not None else "python-fallback"
 
     if dry_run:
-        plan_inputs = {
-            lang: {
+        plan_inputs: dict[str, dict[str, Any]] = {}
+        for lang in sorted_langs:
+            entry: dict[str, Any] = {
                 "filename": norm_inputs[lang].name,
                 "sha256": compute_file_sha256(norm_inputs[lang]),
             }
-            for lang in sorted_langs
-        }
+            if lang in resolved_licenses:
+                entry["license"] = resolved_licenses[lang]
+            plan_inputs[lang] = entry
         manifest: dict[str, Any] = {
             "format": "pg-uv2-shard-manifest-v1",
             "dry_run": True,
@@ -1009,12 +1076,14 @@ def build_uv2_shards(
                 "min_root_freq": min_root_freq,
                 "batch_size": batch_size,
                 "total_sents": total_sents,
+                "allow_share_alike": allow_share_alike,
                 "frontend": frontend_name,
             },
             "command": list(command) if command is not None else [],
             "excluded_families": list(policy.excluded_families),
             "languages": sorted_langs,
             "lang_to_id": lang_to_id,
+            "licenses": resolved_licenses,
             "inputs": plan_inputs,
             "shards": [],
         }
@@ -1027,7 +1096,6 @@ def build_uv2_shards(
             dry_run=True,
         )
 
-    out_path.mkdir(parents=True, exist_ok=True)
     data_by_lang: dict[str, AnnotatedLangData] = {}
     input_meta: dict[str, dict[str, Any]] = {}
 
@@ -1099,19 +1167,21 @@ def build_uv2_shards(
             )
 
         data_by_lang[lang] = ann_data
-        input_meta[lang] = {
+        lang_input_meta: dict[str, Any] = {
             "filename": in_file.name,
             "sha256": in_sha,
             "raw_sents": ann_data.n_sents,
             "raw_tokens": ann_data.n_tokens,
             "skipped_guids": ann_data.skipped_guids,
         }
+        if lang in resolved_licenses:
+            lang_input_meta["license"] = resolved_licenses[lang]
+        input_meta[lang] = lang_input_meta
 
     root_vocab, vocab_skipped_guids = build_root_vocab(
         [data_by_lang[lang] for lang in sorted_langs],
         min_root_freq=min_root_freq,
     )
-    root_vocab_path = out_path / "root_vocab.json"
     vocab_payload = {
         "format": "pg-uv2-root-vocab-v1",
         "special_tokens": list(ROOT_SPECIAL_TOKENS),
@@ -1119,11 +1189,6 @@ def build_uv2_shards(
         "vocab_size": len(root_vocab),
         "token_to_id": root_vocab,
     }
-    root_vocab_path.write_text(
-        json.dumps(vocab_payload, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
-    root_vocab_sha = compute_file_sha256(root_vocab_path)
 
     raw_lang_counts = {lang: data_by_lang[lang].n_sents for lang in sorted_langs}
     probs = compute_temperature_probs(raw_lang_counts, alpha=alpha)
@@ -1135,7 +1200,15 @@ def build_uv2_shards(
         total_sents=total_sents,
     )
 
-    shard_paths: list[Path] = []
+    resolved_out = out_path.resolve()
+    resolved_out.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = resolved_out.parent / f".{resolved_out.name}.tmp.{os.getpid()}"
+    backup_dir = resolved_out.parent / f".{resolved_out.name}.bak.{os.getpid()}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=False)
+
+    shard_names: list[str] = []
     shard_manifests: list[dict[str, Any]] = []
     emitted_sents_by_lang: dict[str, int] = {lang: 0 for lang in sorted_langs}
     emitted_toks_by_lang: dict[str, int] = {lang: 0 for lang in sorted_langs}
@@ -1144,122 +1217,150 @@ def build_uv2_shards(
     total_emitted_ufeat = 0
     total_oov_tokens = 0
 
-    for s_idx, assignments in enumerate(shard_assignments):
-        tensors, lang_sent_counts, lang_tok_counts = _pack_shard_tensors(
-            assignments,
-            data_by_lang,
-            root_vocab,
+    try:
+        stage_vocab_path = stage_dir / "root_vocab.json"
+        stage_vocab_path.write_text(
+            json.dumps(vocab_payload, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
         )
-        n_sents = int(tensors["lang_ids"].shape[0])
-        n_toks = int(tensors["root_ids"].shape[0])
-        n_ufeat = int(tensors["ufeat_ids"].shape[0])
-        total_emitted_sents += n_sents
-        total_emitted_toks += n_toks
-        total_emitted_ufeat += n_ufeat
-        total_oov_tokens += int(np.sum(tensors["root_ids"] == ROOT_UNK_ID))
-        for lang, cnt in lang_sent_counts.items():
-            emitted_sents_by_lang[lang] = emitted_sents_by_lang.get(lang, 0) + cnt
-        for lang, cnt in lang_tok_counts.items():
-            emitted_toks_by_lang[lang] = emitted_toks_by_lang.get(lang, 0) + cnt
+        root_vocab_sha = compute_file_sha256(stage_vocab_path)
 
-        shard_name = f"shard_{s_idx:04d}.safetensors"
-        shard_path = out_path / shard_name
-        _write_safetensors_pure(
-            shard_path,
-            tensors,
-            metadata={
-                "format": "pg-uv2-shard-v1",
-                "shard_index": str(s_idx),
-                "n_shards": str(n_shards),
-                "n_sents": str(n_sents),
-                "n_tokens": str(n_toks),
-                "n_ufeat": str(n_ufeat),
-                "alpha": f"{alpha:.6f}",
-                "seed": str(seed),
-            },
-        )
-        shard_paths.append(shard_path)
-        shard_manifests.append(
-            {
-                "index": s_idx,
-                "filename": shard_name,
-                "sha256": compute_file_sha256(shard_path),
-                "n_sents": n_sents,
-                "n_tokens": n_toks,
-                "n_ufeat": n_ufeat,
-                "lang_sent_counts": lang_sent_counts,
-                "lang_token_counts": lang_tok_counts,
+        for s_idx, assignments in enumerate(shard_assignments):
+            tensors, lang_sent_counts, lang_tok_counts = _pack_shard_tensors(
+                assignments,
+                data_by_lang,
+                root_vocab,
+            )
+            n_sents = int(tensors["lang_ids"].shape[0])
+            n_toks = int(tensors["root_ids"].shape[0])
+            n_ufeat = int(tensors["ufeat_ids"].shape[0])
+            total_emitted_sents += n_sents
+            total_emitted_toks += n_toks
+            total_emitted_ufeat += n_ufeat
+            total_oov_tokens += int(np.sum(tensors["root_ids"] == ROOT_UNK_ID))
+            for lang, cnt in lang_sent_counts.items():
+                emitted_sents_by_lang[lang] = emitted_sents_by_lang.get(lang, 0) + cnt
+            for lang, cnt in lang_tok_counts.items():
+                emitted_toks_by_lang[lang] = emitted_toks_by_lang.get(lang, 0) + cnt
+
+            shard_name = f"shard_{s_idx:04d}.safetensors"
+            stage_shard_path = stage_dir / shard_name
+            _write_safetensors_pure(
+                stage_shard_path,
+                tensors,
+                metadata={
+                    "format": "pg-uv2-shard-v1",
+                    "shard_index": str(s_idx),
+                    "n_shards": str(n_shards),
+                    "n_sents": str(n_sents),
+                    "n_tokens": str(n_toks),
+                    "n_ufeat": str(n_ufeat),
+                    "alpha": f"{alpha:.6f}",
+                    "seed": str(seed),
+                },
+            )
+            shard_names.append(shard_name)
+            shard_manifests.append(
+                {
+                    "index": s_idx,
+                    "filename": shard_name,
+                    "sha256": compute_file_sha256(stage_shard_path),
+                    "n_sents": n_sents,
+                    "n_tokens": n_toks,
+                    "n_ufeat": n_ufeat,
+                    "lang_sent_counts": lang_sent_counts,
+                    "lang_token_counts": lang_tok_counts,
+                }
+            )
+
+        per_language = {
+            lang: {
+                "raw_sents": data_by_lang[lang].n_sents,
+                "raw_tokens": data_by_lang[lang].n_tokens,
+                "emitted_sents": emitted_sents_by_lang[lang],
+                "emitted_tokens": emitted_toks_by_lang[lang],
+                "skipped_guids": data_by_lang[lang].skipped_guids,
             }
+            for lang in sorted_langs
+        }
+        total_skipped_guids = sum(
+            data_by_lang[lang].skipped_guids for lang in sorted_langs
+        ) + vocab_skipped_guids
+
+        manifest = {
+            "format": "pg-uv2-shard-manifest-v1",
+            "dry_run": False,
+            "created_utc": utc_now_iso(),
+            "schema": {
+                "upos_vocab_size": UPOS_VOCAB_SIZE,
+                "ufeat_dim": UFEAT_V2_DIM,
+                "uslot_vocab_size": USLOT_VOCAB_SIZE,
+                "uord_vocab_size": UORD_VOCAB_SIZE,
+                "root_special_tokens": list(ROOT_SPECIAL_TOKENS),
+            },
+            "config": {
+                "n_shards": n_shards,
+                "alpha": alpha,
+                "seed": seed,
+                "device": device,
+                "min_root_freq": min_root_freq,
+                "batch_size": batch_size,
+                "total_sents": total_sents,
+                "allow_share_alike": allow_share_alike,
+                "frontend": frontend_name,
+            },
+            "command": list(command) if command is not None else [],
+            "excluded_families": list(policy.excluded_families),
+            "languages": sorted_langs,
+            "lang_to_id": lang_to_id,
+            "licenses": resolved_licenses,
+            "sampling_probs": probs,
+            "inputs": input_meta,
+            "per_language": per_language,
+            "root_vocab": {
+                "filename": "root_vocab.json",
+                "sha256": root_vocab_sha,
+                "vocab_size": len(root_vocab),
+                "oov_tokens": total_oov_tokens,
+                "total_tokens": total_emitted_toks,
+            },
+            "shards": shard_manifests,
+            "totals": {
+                "n_sents": total_emitted_sents,
+                "n_tokens": total_emitted_toks,
+                "n_ufeat": total_emitted_ufeat,
+                "skipped_guids": total_skipped_guids,
+            },
+        }
+        stage_manifest_path = stage_dir / "manifest.json"
+        stage_manifest_path.write_text(
+            json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
         )
 
-    per_language = {
-        lang: {
-            "raw_sents": data_by_lang[lang].n_sents,
-            "raw_tokens": data_by_lang[lang].n_tokens,
-            "emitted_sents": emitted_sents_by_lang[lang],
-            "emitted_tokens": emitted_toks_by_lang[lang],
-            "skipped_guids": data_by_lang[lang].skipped_guids,
-        }
-        for lang in sorted_langs
-    }
-    total_skipped_guids = sum(
-        data_by_lang[lang].skipped_guids for lang in sorted_langs
-    ) + vocab_skipped_guids
-
-    manifest = {
-        "format": "pg-uv2-shard-manifest-v1",
-        "dry_run": False,
-        "created_utc": utc_now_iso(),
-        "schema": {
-            "upos_vocab_size": UPOS_VOCAB_SIZE,
-            "ufeat_dim": UFEAT_V2_DIM,
-            "uslot_vocab_size": USLOT_VOCAB_SIZE,
-            "uord_vocab_size": UORD_VOCAB_SIZE,
-            "root_special_tokens": list(ROOT_SPECIAL_TOKENS),
-        },
-        "config": {
-            "n_shards": n_shards,
-            "alpha": alpha,
-            "seed": seed,
-            "device": device,
-            "min_root_freq": min_root_freq,
-            "batch_size": batch_size,
-            "total_sents": total_sents,
-            "frontend": frontend_name,
-        },
-        "command": list(command) if command is not None else [],
-        "excluded_families": list(policy.excluded_families),
-        "languages": sorted_langs,
-        "lang_to_id": lang_to_id,
-        "sampling_probs": probs,
-        "inputs": input_meta,
-        "per_language": per_language,
-        "root_vocab": {
-            "filename": "root_vocab.json",
-            "sha256": root_vocab_sha,
-            "vocab_size": len(root_vocab),
-            "oov_tokens": total_oov_tokens,
-            "total_tokens": total_emitted_toks,
-        },
-        "shards": shard_manifests,
-        "totals": {
-            "n_sents": total_emitted_sents,
-            "n_tokens": total_emitted_toks,
-            "n_ufeat": total_emitted_ufeat,
-            "skipped_guids": total_skipped_guids,
-        },
-    }
-    manifest_path = out_path / "manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
-        encoding="utf-8",
-    )
+        # Clean directory swap into out_dir (removes stale shards from earlier runs).
+        if resolved_out.exists():
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            resolved_out.rename(backup_dir)
+            try:
+                stage_dir.rename(resolved_out)
+            except BaseException:
+                backup_dir.rename(resolved_out)
+                raise
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        else:
+            stage_dir.rename(resolved_out)
+    except BaseException:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
     return ShardBuildResult(
         out_dir=out_path,
-        manifest_path=manifest_path,
-        root_vocab_path=root_vocab_path,
-        shard_paths=tuple(shard_paths),
+        manifest_path=out_path / "manifest.json",
+        root_vocab_path=out_path / "root_vocab.json",
+        shard_paths=tuple(out_path / name for name in shard_names),
         manifest=manifest,
         dry_run=False,
     )

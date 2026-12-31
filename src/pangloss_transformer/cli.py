@@ -46,6 +46,9 @@ def _parse_kv_pairs(items: Sequence[str] | None, *, flag: str) -> dict[str, str]
 
 
 def _cmd_fast_shard(args: argparse.Namespace) -> int:
+    if not str(args.out_dir).strip():
+        print("ERROR: --out-dir must not be empty.", file=sys.stderr)
+        return 2
     try:
         inputs = _parse_kv_pairs(args.input, flag="--input")
         spacy_models = _parse_kv_pairs(args.spacy_model, flag="--spacy-model") or None
@@ -56,6 +59,9 @@ def _cmd_fast_shard(args: argparse.Namespace) -> int:
     sanitized_cmd = ["pg-transformer", "fast-shard"]
     for lang, raw_path in sorted(inputs.items()):
         sanitized_cmd.extend(["--input", f"{lang}={Path(raw_path).name}"])
+    if spacy_models:
+        for lang, model_name in sorted(spacy_models.items()):
+            sanitized_cmd.extend(["--spacy-model", f"{lang}={model_name}"])
     sanitized_cmd.extend(
         [
             "--out-dir",
