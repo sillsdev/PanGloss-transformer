@@ -28,6 +28,107 @@ def _parse_csv(raw: str | None) -> tuple[str, ...] | None:
     return items or None
 
 
+def _parse_kv_pairs(items: Sequence[str] | None, *, flag: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for item in items or ():
+        if "=" not in item:
+            raise ValueError(f"{flag} expects LANG=VALUE, got {item!r}.")
+        key, val = item.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key or not val:
+            raise ValueError(f"{flag} expects non-empty LANG=VALUE, got {item!r}.")
+        norm_key = key.lower().replace("_", "-")
+        if norm_key in out:
+            raise ValueError(f"Duplicate language {key!r} supplied to {flag}.")
+        out[norm_key] = val
+    return out
+
+
+def _cmd_fast_shard(args: argparse.Namespace) -> int:
+    try:
+        inputs = _parse_kv_pairs(args.input, flag="--input")
+        spacy_models = _parse_kv_pairs(args.spacy_model, flag="--spacy-model") or None
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+
+    sanitized_cmd = ["pg-transformer", "fast-shard"]
+    for lang, raw_path in sorted(inputs.items()):
+        sanitized_cmd.extend(["--input", f"{lang}={Path(raw_path).name}"])
+    sanitized_cmd.extend(
+        [
+            "--out-dir",
+            Path(args.out_dir).name or args.out_dir,
+            "--n-shards",
+            str(args.n_shards),
+            "--alpha",
+            str(args.alpha),
+            "--seed",
+            str(args.seed),
+            "--device",
+            str(args.device),
+            "--min-root-freq",
+            str(args.min_root_freq),
+            "--batch-size",
+            str(args.batch_size),
+        ]
+    )
+    if args.total_sents is not None:
+        sanitized_cmd.extend(["--total-sents", str(args.total_sents)])
+    if args.no_rust:
+        sanitized_cmd.append("--no-rust")
+    if args.dry_run:
+        sanitized_cmd.append("--dry-run")
+
+    try:
+        # Lazy import so lightweight environments without numpy can still use corpus CLI.
+        from .fast_parse.pipeline import build_uv2_shards
+
+        result = build_uv2_shards(
+            inputs=inputs,
+            out_dir=Path(args.out_dir),
+            n_shards=args.n_shards,
+            alpha=args.alpha,
+            seed=args.seed,
+            device=args.device,
+            min_root_freq=args.min_root_freq,
+            batch_size=args.batch_size,
+            total_sents=args.total_sents,
+            dry_run=bool(args.dry_run),
+            exclude_path=Path(args.exclude) if args.exclude else None,
+            spacy_models=spacy_models,
+            use_rust=not bool(args.no_rust),
+            command=sanitized_cmd,
+        )
+    except (CorpusConfigError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ImportError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: fast-shard failed: {exc}", file=sys.stderr)
+        return 1
+
+    if result.dry_run:
+        langs = ",".join(result.manifest["languages"])
+        print(
+            f"OK [dry-run]: fast-shard validated langs=[{langs}] "
+            f"n_shards={args.n_shards} alpha={args.alpha} seed={args.seed} "
+            f"frontend={result.manifest['config']['frontend']}"
+        )
+        return 0
+
+    totals = result.manifest["totals"]
+    print(
+        f"OK [fast-shard]: wrote {len(result.shard_paths)} shards to {result.out_dir} "
+        f"(sents={totals['n_sents']}, tokens={totals['n_tokens']}, "
+        f"ufeat={totals['n_ufeat']}, manifest={result.manifest_path})"
+    )
+    return 0
+
+
 def _cmd_corpus_validate(args: argparse.Namespace) -> int:
     exclude_path = Path(args.exclude) if args.exclude else None
     if exclude_path is not None and not args.config:
@@ -234,6 +335,83 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate config and exit without downloading data or writing manifests.",
     )
 
+    fast_shard_parser = subparsers.add_parser(
+        "fast-shard",
+        help="Build temperature-balanced PanGloss-U v2 .safetensors shards.",
+    )
+    fast_shard_parser.add_argument(
+        "--input",
+        action="append",
+        required=True,
+        metavar="LANG=PATH",
+        help="Input raw text file for a language (repeatable, e.g. --input en=en.txt).",
+    )
+    fast_shard_parser.add_argument(
+        "--out-dir",
+        required=True,
+        help="Output directory for shard_*.safetensors, root_vocab.json, and manifest.json.",
+    )
+    fast_shard_parser.add_argument(
+        "--n-shards",
+        type=int,
+        default=4,
+        help="Number of equal-sized output .safetensors shards.",
+    )
+    fast_shard_parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.5,
+        help="Temperature exponent in [0.0, 1.0] for language balancing (q_i ~ n_i ** alpha).",
+    )
+    fast_shard_parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Deterministic RNG seed for shuffling and interleaving.",
+    )
+    fast_shard_parser.add_argument(
+        "--device",
+        default="auto",
+        help="Device for FastSpacyExactGPU inference ('auto', 'cpu', or 'cuda').",
+    )
+    fast_shard_parser.add_argument(
+        "--min-root-freq",
+        type=int,
+        default=2,
+        help="Minimum lemma frequency required for inclusion in root_vocab.json.",
+    )
+    fast_shard_parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=1024,
+        help="Sentence batch size for FastSpacyExactGPU inference.",
+    )
+    fast_shard_parser.add_argument(
+        "--total-sents",
+        type=int,
+        help="Optional override for total interleaved sentences across all shards.",
+    )
+    fast_shard_parser.add_argument(
+        "--exclude",
+        help="Optional path to an exclude-families.yaml policy file.",
+    )
+    fast_shard_parser.add_argument(
+        "--spacy-model",
+        action="append",
+        metavar="LANG=MODEL",
+        help="Optional override for spaCy _sm model name per language (repeatable).",
+    )
+    fast_shard_parser.add_argument(
+        "--no-rust",
+        action="store_true",
+        help="Disable pg-fast-shard binary lookup and use pure-Python tokenization fallback.",
+    )
+    fast_shard_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate language exclusions and inputs without running annotation or writing files.",
+    )
+
     return parser
 
 
@@ -248,6 +426,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_corpus_fetch(args)
         parser.parse_args(["corpus", "--help"])
         return 0
+    if args.command == "fast-shard":
+        return _cmd_fast_shard(args)
     parser.print_help()
     return 0
 
