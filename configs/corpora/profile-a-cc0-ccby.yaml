@@ -85,7 +85,7 @@ sources:
     revision: main
     domain: literary
     license: Public-Domain
-    license_note: US Public Domain books
+    license_note: US Public Domain books (fetched via Gutendex catalog or explicit options.urls)
     share_alike: false
     weight: 0.20
     languages:
@@ -97,6 +97,8 @@ sources:
       - hu
       - el
     max_sentences_per_lang: 500000
+    options:
+      catalog_url: https://gutendex.com/books/
 
   ud-finnish-ftb:
     handler: ud_conllu
@@ -109,3 +111,6 @@ sources:
     languages:
       - fi
     max_sentences_per_lang: 20000
+    options:
+      files:
+        fi: fi_ftb-ud-train.conllu

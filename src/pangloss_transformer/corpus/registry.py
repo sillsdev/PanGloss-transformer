@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -87,16 +88,41 @@ class ExcludePolicy:
         return _normalize_id(family) in {_normalize_id(f) for f in self.excluded_families}
 
     def is_language_excluded(self, lang: str) -> bool:
-        return _normalize_lang(lang) in self.excluded_languages
+        norm = _normalize_lang(lang)
+        base = _base_lang(lang)
+        return norm in self.excluded_languages or base in self.excluded_languages
 
     def is_corpus_blocked(self, identifier: str) -> str | None:
         """Return the matching blocked corpus rule if ``identifier`` is blocked."""
-        candidates = _identifier_candidates(identifier)
+        segments = _identifier_segments(identifier)
+        if not segments:
+            return None
         for rule in self.blocked_corpus_ids:
-            rule_candidates = _identifier_candidates(rule)
-            if candidates & rule_candidates:
+            if _rule_matches_segments(rule, segments):
                 return rule
         return None
+
+
+def merge_exclude_policies(base: ExcludePolicy, extra: ExcludePolicy) -> ExcludePolicy:
+    """Return a new ``ExcludePolicy`` equal to the union of ``base`` and ``extra``."""
+    merged_family_langs: dict[str, tuple[str, ...]] = dict(base.family_languages)
+    for fam, codes in extra.family_languages.items():
+        existing = merged_family_langs.get(fam, ())
+        merged_family_langs[fam] = tuple(dict.fromkeys((*existing, *codes)))
+    merged_flagged = dict(base.flagged_corpora)
+    merged_flagged.update(extra.flagged_corpora)
+    return ExcludePolicy(
+        excluded_families=tuple(
+            dict.fromkeys((*base.excluded_families, *extra.excluded_families))
+        ),
+        excluded_languages=base.excluded_languages | extra.excluded_languages,
+        family_languages=merged_family_langs,
+        blocked_licenses=tuple(dict.fromkeys((*base.blocked_licenses, *extra.blocked_licenses))),
+        blocked_corpus_ids=tuple(
+            dict.fromkeys((*base.blocked_corpus_ids, *extra.blocked_corpus_ids))
+        ),
+        flagged_corpora=merged_flagged,
+    )
 
 
 @dataclass(frozen=True)
@@ -167,21 +193,68 @@ def _normalize_id(value: str) -> str:
 
 
 def _normalize_lang(value: str) -> str:
-    return value.strip().lower()
+    return value.strip().lower().replace("_", "-")
+
+
+def _base_lang(value: str) -> str:
+    return _normalize_lang(value).split("-", 1)[0]
 
 
 def _normalize_license(value: str) -> str:
-    return re.sub(r"\s+", "-", value.strip().lower())
+    prepared = re.sub(r"\s+and\s+", "/", value.strip(), flags=re.IGNORECASE)
+    return re.sub(r"\s+", "-", prepared.lower())
 
 
-def _identifier_candidates(identifier: str) -> set[str]:
-    norm = _normalize_id(identifier)
-    if not norm:
-        return set()
-    candidates = {norm}
-    if "/" in norm:
-        candidates.add(norm.rsplit("/", 1)[-1])
-    return candidates
+def _compact(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def _identifier_segments(identifier: str) -> list[str]:
+    stripped = identifier.strip().lower()
+    if not stripped:
+        return []
+    parts = [part for part in re.split(r"[/\\?#&=:\s]+", stripped) if part]
+    if stripped not in parts:
+        parts.append(stripped)
+    return parts
+
+
+def _rule_matches_segments(rule: str, segments: Sequence[str]) -> bool:
+    rule_clean = rule.strip().lower()
+    if not rule_clean:
+        return False
+    rule_parts = [part for part in rule_clean.split("/") if part]
+    targets = [rule_clean]
+    if rule_parts and rule_parts[-1] != rule_clean:
+        targets.append(rule_parts[-1])
+
+    for target in targets:
+        target_compact = _compact(target)
+        if not target_compact:
+            continue
+        if len(target_compact) >= 5:
+            for seg in segments:
+                if target_compact in _compact(seg):
+                    return True
+        else:
+            for seg in segments:
+                tokens = [tok for tok in _SEGMENT_RE.split(seg) if tok]
+                if target_compact in tokens:
+                    return True
+    return False
+
+
+def _iter_option_strings(value: Any) -> Iterable[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, Mapping):
+        for k, v in value.items():
+            if isinstance(k, str):
+                yield k
+            yield from _iter_option_strings(v)
+    elif isinstance(value, list | tuple | set | frozenset):
+        for item in value:
+            yield from _iter_option_strings(item)
 
 
 def is_license_share_alike(license_id: str) -> bool:
@@ -229,7 +302,7 @@ def is_license_allowed(
             f"ShareAlike license {license_id!r} is not allowed in a share_alike=false profile.",
         )
 
-    parts = [p.strip() for p in _SPLIT_COMPOUND_RE.split(norm) if p.strip()]
+    parts = [p.strip(" -") for p in _SPLIT_COMPOUND_RE.split(norm) if p.strip(" -")]
     if not parts:
         return False, f"License {license_id!r} could not be parsed."
 
@@ -422,8 +495,8 @@ def validate_source(
     if source.handler not in KNOWN_HANDLERS:
         known = ", ".join(sorted(KNOWN_HANDLERS))
         raise CorpusConfigError(f"{ctx}: unknown handler {source.handler!r} (expected: {known}).")
-    if source.weight <= 0:
-        raise CorpusConfigError(f"{ctx}: weight must be > 0, got {source.weight}.")
+    if not math.isfinite(source.weight) or source.weight <= 0:
+        raise CorpusConfigError(f"{ctx}: weight must be finite and > 0, got {source.weight}.")
     if source.max_sentences_per_lang <= 0:
         raise CorpusConfigError(
             f"{ctx}: max_sentences_per_lang must be > 0, got {source.max_sentences_per_lang}."
@@ -440,6 +513,13 @@ def validate_source(
         raise CorpusConfigError(
             f"{ctx}: blocked source {source.source!r} matching rule {blocked_by_src!r}."
         )
+
+    for opt_str in _iter_option_strings(source.options):
+        blocked_by_opt = policy.is_corpus_blocked(opt_str)
+        if blocked_by_opt is not None:
+            raise CorpusConfigError(
+                f"{ctx}: blocked option value {opt_str!r} matching rule {blocked_by_opt!r}."
+            )
 
     for fam in source.families:
         if policy.is_family_excluded(fam):
@@ -538,18 +618,30 @@ def _load_profile_recursive(
                 parent_defaults = p_meta["default_languages"]
             if parent_exclude is None:
                 parent_exclude = p_exclude
+            else:
+                parent_exclude = merge_exclude_policies(parent_exclude, p_exclude)
             seen_extends.extend(p_ext)
             seen_extends.append(rel)
 
-        # Resolve exclusion policy for this profile.
-        if exclude_path is not None:
-            policy = load_exclude_policy(exclude_path)
-        elif data.get("exclude_file"):
+        # Resolve and union exclusion policies across parent(s) and child.
+        local_policy: ExcludePolicy | None = None
+        if data.get("exclude_file"):
             eff_exclude = (resolved.parent / _require_str(data, "exclude_file", ctx)).resolve()
-            policy = load_exclude_policy(eff_exclude)
-        elif parent_exclude is not None:
-            policy = parent_exclude
-        else:
+            local_policy = load_exclude_policy(eff_exclude)
+
+        policy: ExcludePolicy | None = parent_exclude
+        if local_policy is not None:
+            policy = (
+                local_policy if policy is None else merge_exclude_policies(policy, local_policy)
+            )
+        if exclude_path is not None:
+            override_policy = load_exclude_policy(exclude_path)
+            policy = (
+                override_policy
+                if policy is None
+                else merge_exclude_policies(policy, override_policy)
+            )
+        if policy is None:
             raise CorpusConfigError(
                 f"{ctx}: missing 'exclude_file' and no --exclude policy supplied."
             )

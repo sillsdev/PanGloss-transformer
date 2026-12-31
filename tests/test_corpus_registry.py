@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,7 @@ import yaml
 from pangloss_transformer import cli
 from pangloss_transformer.corpus import (
     CorpusConfigError,
+    CorpusManifest,
     CorpusSource,
     ExcludePolicy,
     FetchOptions,
@@ -31,6 +34,7 @@ from pangloss_transformer.corpus import (
     validate_source,
     verify_manifest,
 )
+from pangloss_transformer.corpus import fetch as fetch_mod
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CORPORA_DIR = REPO_ROOT / "configs" / "corpora"
@@ -68,12 +72,15 @@ def test_shipped_exclude_policy_validates() -> None:
 
     required_langs = (
         "swh",
+        "swa",
+        "swc",
         "sw",
         "tur",
         "tr",
         "tam",
         "ta",
         "ceb",
+        "fil",
         "aze",
         "uzb",
         "kaz",
@@ -149,6 +156,8 @@ def test_shipped_profile_b_extends_profile_a() -> None:
     assert expected_subset.issubset(ids)
     morphynet = next(src for src in profile.sources if src.corpus_id == "morphynet")
     assert morphynet.opt_in is True
+    assert morphynet.license == "CC-BY-SA-4.0"
+    assert set(morphynet.languages) == {"en", "de", "fi", "hu", "pl", "es"}
     assert "tur" in morphynet.exclude_languages
     assert "tr" in morphynet.exclude_languages
     assert sum(profile.normalized_weights().values()) == pytest.approx(1.0)
@@ -156,7 +165,28 @@ def test_shipped_profile_b_extends_profile_a() -> None:
 
 @pytest.mark.parametrize(
     "lang",
-    ["swh", "sw", "tur", "tr", "tam", "ta", "ceb", "aze", "uzb", "kaz", "zul", "tgl"],
+    [
+        "swh",
+        "swa",
+        "swc",
+        "swh-KE",
+        "sw",
+        "sw_TZ",
+        "tur",
+        "tur-TR",
+        "tr",
+        "tam",
+        "tam-IN",
+        "ta",
+        "ceb",
+        "ceb-PH",
+        "fil",
+        "aze",
+        "uzb",
+        "kaz",
+        "zul",
+        "tgl",
+    ],
 )
 def test_guardrail_rejects_excluded_languages(lang: str) -> None:
     policy = load_exclude_policy(EXCLUDE_YAML)
@@ -205,12 +235,24 @@ def test_guardrail_rejects_blocked_licenses(license_id: str) -> None:
     "corpus_id,upstream",
     [
         ("OpenSubtitles", "Helsinki-NLP/open_subtitles"),
+        ("benign-id", "Helsinki-NLP/open_subtitles"),
+        ("benign-id", "Helsinki-NLP/opus_opensubtitles"),
+        ("benign-id", "OpenSubtitles2018"),
         ("QED", "Helsinki-NLP/qed"),
+        ("benign-id", "Helsinki-NLP/qed_amara"),
         ("News-Commentary", "Helsinki-NLP/news_commentary"),
+        ("benign-id", "Helsinki-NLP/news_commentary_v16"),
         ("custom-id", "Helsinki-NLP/QED"),
         ("custom-id", "HuggingFaceFW/fineweb-2"),
+        ("custom-id", "HuggingFaceFW/fineweb2"),
+        (
+            "custom-id",
+            "https://huggingface.co/datasets/HuggingFaceFW/fineweb-2/resolve/main/data",
+        ),
         ("my-oscar", "OSCAR"),
+        ("benign-id", "oscar-corpus/OSCAR-2301"),
         ("ccmatrix-en", "CCMatrix"),
+        ("benign-id", "allenai/ccmatrix-v2"),
         ("UD_Polish-PDB", "UniversalDependencies/UD_Polish-PDB"),
     ],
 )
@@ -219,6 +261,27 @@ def test_guardrail_rejects_blocked_corpora(corpus_id: str, upstream: str) -> Non
     src = _make_valid_source(corpus_id=corpus_id, source=upstream)
     with pytest.raises(CorpusConfigError, match="blocked"):
         validate_source(src, policy, allow_share_alike=True)
+
+
+def test_guardrail_scans_source_options_and_avoids_short_false_positives() -> None:
+    policy = load_exclude_policy(EXCLUDE_YAML)
+    blocked_opt = _make_valid_source(
+        corpus_id="benign-ud",
+        source="example/benign",
+        options={
+            "urls": {
+                "pl": (
+                    "https://raw.githubusercontent.com/UniversalDependencies/"
+                    "UD_Polish-PDB/r2.15/pl_pdb-ud-train.conllu"
+                )
+            }
+        },
+    )
+    with pytest.raises(CorpusConfigError, match="blocked option"):
+        validate_source(blocked_opt, policy, allow_share_alike=True)
+
+    # Short acronym QED must not falsely match unrelated words like "required".
+    assert policy.is_corpus_blocked("example/required-reading") is None
 
 
 def test_guardrail_rejects_share_alike_in_profile_a() -> None:
@@ -559,10 +622,68 @@ def test_cli_validate_and_fetch_exit_codes(
         capture_output=True,
         text=True,
         check=False,
-        env={"PYTHONPATH": str(REPO_ROOT / "src")},
+        env=dict(os.environ),
     )
     assert proc.returncode == 0
     assert "OK:" in proc.stdout
+
+    # Profile B skips opt-in sources by default and prints SKIP message.
+    b_manifests = tmp_path / "b-dry"
+    assert (
+        cli.main(
+            [
+                "corpus",
+                "fetch",
+                "--config",
+                str(PROFILE_B_YAML),
+                "--dry-run",
+                "--manifest-dir",
+                str(b_manifests),
+            ]
+        )
+        == 0
+    )
+    b_out = capsys.readouterr().out
+    assert "SKIP [opt-in]: morphynet" in b_out
+    assert not (b_manifests / "morphynet.json").exists()
+
+    # Passing --include-opt-in includes MorphyNet.
+    b_opt_manifests = tmp_path / "b-opt-dry"
+    assert (
+        cli.main(
+            [
+                "corpus",
+                "fetch",
+                "--config",
+                str(PROFILE_B_YAML),
+                "--dry-run",
+                "--include-opt-in",
+                "--manifest-dir",
+                str(b_opt_manifests),
+            ]
+        )
+        == 0
+    )
+    assert (b_opt_manifests / "morphynet.json").is_file()
+
+    # Non-positive --max-sentences-per-lang must fail with exit code 2.
+    assert (
+        cli.main(
+            [
+                "corpus",
+                "fetch",
+                "--config",
+                str(PROFILE_A_YAML),
+                "--dry-run",
+                "--max-sentences-per-lang",
+                "0",
+                "--manifest-dir",
+                str(tmp_path / "bad-cap"),
+            ]
+        )
+        == 2
+    )
+    assert "max_sentences_per_lang" in capsys.readouterr().err
 
 
 def test_unknown_handler_and_invalid_weights() -> None:
@@ -570,11 +691,356 @@ def test_unknown_handler_and_invalid_weights() -> None:
     assert isinstance(policy, ExcludePolicy)
     with pytest.raises(CorpusConfigError, match="unknown handler"):
         validate_source(_make_valid_source(handler="nonexistent"), policy, allow_share_alike=True)
-    with pytest.raises(CorpusConfigError, match="weight"):
-        validate_source(_make_valid_source(weight=0.0), policy, allow_share_alike=True)
+    for bad_weight in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(CorpusConfigError, match="weight"):
+            validate_source(
+                _make_valid_source(weight=bad_weight),
+                policy,
+                allow_share_alike=True,
+            )
     with pytest.raises(CorpusConfigError, match="max_sentences_per_lang"):
         validate_source(
             _make_valid_source(max_sentences_per_lang=0),
             policy,
             allow_share_alike=True,
         )
+
+
+def test_opt_in_skipped_by_default_and_policy_union(tmp_path: Path) -> None:
+    profile_b = load_profile(PROFILE_B_YAML)
+    default_res = fetch_profile(
+        profile_b,
+        FetchOptions(
+            output_dir=tmp_path / "out",
+            manifest_dir=tmp_path / "m-default",
+            dry_run=True,
+        ),
+    )
+    assert "morphynet" not in {r.corpus_id for r in default_res}
+
+    explicit_res = fetch_profile(
+        profile_b,
+        FetchOptions(
+            output_dir=tmp_path / "out",
+            manifest_dir=tmp_path / "m-explicit",
+            sources=("morphynet",),
+            dry_run=True,
+        ),
+    )
+    assert [r.corpus_id for r in explicit_res] == ["morphynet"]
+
+    # Union of parent and child exclude_file policies (plus multi-parent extends).
+    p1_exc = _write_yaml(
+        tmp_path / "exc1.yaml",
+        {
+            "excluded_families": {"bantu": ["swh"]},
+            "blocked_licenses": ["CC-BY-NC"],
+            "blocked_corpus_ids": ["QED"],
+        },
+    )
+    p2_exc = _write_yaml(
+        tmp_path / "exc2.yaml",
+        {
+            "excluded_families": {"turkic": ["tur"]},
+            "blocked_licenses": ["proprietary"],
+            "blocked_corpus_ids": ["OSCAR"],
+        },
+    )
+    c_exc = _write_yaml(
+        tmp_path / "exc_child.yaml",
+        {
+            "excluded_families": {"dravidian": ["tam"]},
+            "blocked_licenses": ["research-only"],
+            "blocked_corpus_ids": ["CCMatrix"],
+        },
+    )
+    p1 = _write_yaml(
+        tmp_path / "p1.yaml",
+        {
+            "profile": "p1",
+            "share_alike": False,
+            "exclude_file": p1_exc.name,
+            "default_languages": ["en"],
+            "sources": {
+                "s1": {
+                    "handler": "europarl",
+                    "source": "example/s1",
+                    "revision": "main",
+                    "domain": "formal",
+                    "license": "CC0-1.0",
+                    "share_alike": False,
+                    "weight": 1.0,
+                    "languages": ["en"],
+                    "max_sentences_per_lang": 10,
+                }
+            },
+        },
+    )
+    p2 = _write_yaml(
+        tmp_path / "p2.yaml",
+        {
+            "profile": "p2",
+            "share_alike": False,
+            "exclude_file": p2_exc.name,
+            "default_languages": ["en"],
+            "sources": {},
+        },
+    )
+    child = _write_yaml(
+        tmp_path / "child_union.yaml",
+        {
+            "profile": "child-union",
+            "extends": [p1.name, p2.name],
+            "share_alike": False,
+            "exclude_file": c_exc.name,
+            "default_languages": ["en"],
+            "sources": {},
+        },
+    )
+    merged = load_profile(child)
+    assert merged.exclude_policy.is_language_excluded("swh")
+    assert merged.exclude_policy.is_language_excluded("tur")
+    assert merged.exclude_policy.is_language_excluded("tam")
+    assert merged.exclude_policy.is_corpus_blocked("QED") is not None
+    assert merged.exclude_policy.is_corpus_blocked("OSCAR") is not None
+    assert merged.exclude_policy.is_corpus_blocked("CCMatrix") is not None
+
+
+def test_refetch_cleans_stale_language_files(tmp_path: Path) -> None:
+    fixtures = tmp_path / "fixtures"
+    ep_dir = fixtures / "europarl-v7"
+    ep_dir.mkdir(parents=True)
+    (ep_dir / "en.txt").write_text("English one.\nEnglish two.\n", encoding="utf-8")
+    (ep_dir / "fi.txt").write_text("Finnish one.\nFinnish two.\n", encoding="utf-8")
+
+    profile = load_profile(PROFILE_A_YAML)
+    out_dir = tmp_path / "data"
+    manifest_dir = tmp_path / "manifests"
+
+    fetch_profile(
+        profile,
+        FetchOptions(
+            output_dir=out_dir,
+            manifest_dir=manifest_dir,
+            sources=("europarl-v7",),
+            languages=("en", "fi"),
+            local_fixtures_dir=fixtures,
+            created_utc="2026-01-01T00:00:00Z",
+        ),
+    )
+    assert (out_dir / "europarl-v7" / "fi").is_dir()
+
+    narrow = fetch_profile(
+        profile,
+        FetchOptions(
+            output_dir=out_dir,
+            manifest_dir=manifest_dir,
+            sources=("europarl-v7",),
+            languages=("en",),
+            local_fixtures_dir=fixtures,
+            created_utc="2026-01-01T00:00:00Z",
+        ),
+    )
+    assert not (out_dir / "europarl-v7" / "fi").exists()
+    assert verify_manifest(narrow[0].manifest_path, out_dir / "europarl-v7") is True
+
+
+def test_mocked_remote_handlers_and_oversampling(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, object, object]] = []
+
+    def fake_load_dataset(
+        source: str,
+        name: str | None = None,
+        split: str | None = None,
+        **_: object,
+    ) -> list[dict[str, object]]:
+        calls.append((source, name, split))
+        if source == "Helsinki-NLP/tatoeba_mt" and split == "train":
+            raise ValueError("no train split")
+        if source == "Helsinki-NLP/tatoeba_mt":
+            assert name is not None
+            return [
+                {"sourceString": f"src-{i}", "targetString": f"tgt-{i}"}
+                for i in range(40)
+            ]
+        lang_key = "en"
+        if name and "-" in name:
+            parts = name.split("-")
+            lang_key = parts[0] if parts[0] != "en" else parts[1]
+        return [
+            {"translation": {lang_key: f"sentence-{i // 2}"}, "text": f"wiki-{i}"}
+            for i in range(40)
+        ]
+
+    fake_datasets = types.SimpleNamespace(load_dataset=fake_load_dataset)
+    monkeypatch.setitem(sys.modules, "datasets", fake_datasets)
+
+    # Sorted pairs for Europarl & Global Voices.
+    ep_src = _make_valid_source(corpus_id="ep", source="Helsinki-NLP/europarl")
+    list(fetch_mod._fetch_europarl(ep_src, "de", 5, None))
+    list(fetch_mod._fetch_europarl(ep_src, "el", 5, None))
+    list(fetch_mod._fetch_europarl(ep_src, "fi", 5, None))
+    assert calls[:3] == [
+        ("Helsinki-NLP/europarl", "de-en", "train"),
+        ("Helsinki-NLP/europarl", "el-en", "train"),
+        ("Helsinki-NLP/europarl", "en-fi", "train"),
+    ]
+
+    # Tatoeba uses ISO-639-3 sorted pairs, falls back to validation, picks correct side.
+    tat_src = _make_valid_source(
+        corpus_id="tat",
+        handler="tatoeba",
+        source="Helsinki-NLP/tatoeba_mt",
+    )
+    de_rows = list(fetch_mod._fetch_tatoeba(tat_src, "de", 3, None))
+    fi_rows = list(fetch_mod._fetch_tatoeba(tat_src, "fi", 3, None))
+    assert de_rows == ["src-0", "src-1", "src-2"]
+    assert fi_rows == ["tgt-0", "tgt-1", "tgt-2"]
+    assert ("Helsinki-NLP/tatoeba_mt", "deu-eng", "validation") in calls
+    assert ("Helsinki-NLP/tatoeba_mt", "eng-fin", "validation") in calls
+
+    # Oversampling lets deterministic_sample pick distinct subsets per seed.
+    profile_a = load_profile(PROFILE_A_YAML)
+    r_seed1 = fetch_profile(
+        profile_a,
+        FetchOptions(
+            output_dir=tmp_path / "ov1",
+            manifest_dir=tmp_path / "ovm1",
+            sources=("europarl-v7",),
+            languages=("fi",),
+            max_sentences_per_lang=6,
+            oversample_factor=5,
+            seed=1,
+            created_utc="2026-01-01T00:00:00Z",
+        ),
+    )
+    r_seed2 = fetch_profile(
+        profile_a,
+        FetchOptions(
+            output_dir=tmp_path / "ov2",
+            manifest_dir=tmp_path / "ovm2",
+            sources=("europarl-v7",),
+            languages=("fi",),
+            max_sentences_per_lang=6,
+            oversample_factor=5,
+            seed=2,
+            created_utc="2026-01-01T00:00:00Z",
+        ),
+    )
+    assert r_seed1[0].manifest.sentence_counts == {"fi": 6}
+    assert r_seed2[0].manifest.sentence_counts == {"fi": 6}
+    assert r_seed1[0].manifest.sha256 != r_seed2[0].manifest.sha256
+
+    # Mocked HTTP handlers: UD CoNLL-U real filenames, MorphyNet ISO-639-3 subsets, Gutenberg.
+    fetched_urls: list[str] = []
+
+    def fake_http_get_lines(url: str) -> list[str]:
+        fetched_urls.append(url)
+        if url.endswith(".conllu"):
+            return ["# text = Test sentence.", "1\tTest\ttest\tNOUN\t_\t_\t0\troot\t_\t_"]
+        if "gutendex.com" in url:
+            return [
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "formats": {
+                                    "text/plain; charset=utf-8": (
+                                        "https://www.gutenberg.org/test.txt"
+                                    )
+                                }
+                            }
+                        ]
+                    }
+                )
+            ]
+        if url.endswith("test.txt"):
+            return ["Chapter One", "It was a bright day."]
+        return ["walk\twalked\tV;PST"]
+
+    monkeypatch.setattr(fetch_mod, "_http_get_lines", fake_http_get_lines)
+
+    profile_b = load_profile(PROFILE_B_YAML)
+    ud_expected = {
+        "ud-finnish-ftb": ("fi", "fi_ftb-ud-train.conllu"),
+        "ud-icelandic-icepahc": ("is", "is_icepahc-ud-train.conllu"),
+        "ud-finnish-tdt": ("fi", "fi_tdt-ud-train.conllu"),
+        "ud-romanian-rrt": ("ro", "ro_rrt-ud-train.conllu"),
+        "ud-croatian-set": ("hr", "hr_set-ud-train.conllu"),
+    }
+    for cid, (lang, filename) in ud_expected.items():
+        src = next(s for s in profile_b.sources if s.corpus_id == cid)
+        rows = list(fetch_mod._fetch_ud_conllu(src, lang, 5, None))
+        assert rows == ["Test sentence."]
+        assert any(u.endswith(f"/{filename}") for u in fetched_urls)
+
+    # UD source without filename/URL fails loudly instead of guessing.
+    with pytest.raises(CorpusConfigError, match="options.files"):
+        fetch_mod._resolve_ud_conllu_url(
+            _make_valid_source(corpus_id="bad-ud", handler="ud_conllu"),
+            "fi",
+        )
+
+    # Gutenberg catalog resolution works when options.urls is omitted.
+    gut_src = next(s for s in profile_a.sources if s.corpus_id == "project-gutenberg")
+    gut_rows = list(fetch_mod._fetch_gutenberg(gut_src, "en", 10, None))
+    assert gut_rows == ["Chapter One", "It was a bright day."]
+
+    # MorphyNet uses ISO-639-3 codes and fetches both inflectional and derivational TSVs.
+    mn_src = next(s for s in profile_b.sources if s.corpus_id == "morphynet")
+    fetched_urls.clear()
+    mn_rows = list(fetch_mod._fetch_morphynet(mn_src, "en", 10, None))
+    assert len(mn_rows) == 2
+    assert any(u.endswith("/eng/eng.inflectional.v1.tsv") for u in fetched_urls)
+    assert any(u.endswith("/eng/eng.derivational.v1.tsv") for u in fetched_urls)
+    with pytest.raises(CorpusConfigError, match="excluded"):
+        fetch_mod._fetch_morphynet(mn_src, "tur-TR", 10, None)
+
+
+def test_p3_license_and_scheme_and_manifest_strictness(tmp_path: Path) -> None:
+    policy = load_exclude_policy(EXCLUDE_YAML)
+    assert is_license_allowed("CC-BY-SA-3.0 and GFDL", policy, allow_share_alike=True) == (
+        True,
+        "ok",
+    )
+    assert is_license_allowed("CC-BY-SA-3.0 + GFDL", policy, allow_share_alike=True) == (
+        True,
+        "ok",
+    )
+
+    with pytest.raises(ValueError, match="unsupported scheme"):
+        fetch_mod._http_get_lines("file:///etc/passwd")
+
+    bad_data = {
+        "corpus_id": "x",
+        "profile": "p",
+        "source": "s",
+        "revision": "main",
+        "license": "CC0-1.0",
+        "share_alike": "false",
+        "languages": ["en"],
+        "excluded_families": ["bantu"],
+        "sentence_counts": {"en": 1},
+        "sha256": "0" * 64,
+        "seed": 42,
+        "command": "cmd",
+        "created_utc": "2026-01-01T00:00:00Z",
+    }
+    with pytest.raises(ValueError, match="must be a boolean"):
+        CorpusManifest.from_dict(bad_data)
+
+    # Plan hash reacts to split ratios, options, and exclude_languages.
+    profile = load_profile(PROFILE_A_YAML)
+    src = profile.sources[0]
+    base_opts = FetchOptions(output_dir=tmp_path / "o", manifest_dir=tmp_path / "m")
+    ratio_opts = FetchOptions(
+        output_dir=tmp_path / "o",
+        manifest_dir=tmp_path / "m",
+        val_ratio=0.1,
+    )
+    h1 = fetch_mod._plan_sha256(profile, src, ("en",), base_opts, 100)
+    h2 = fetch_mod._plan_sha256(profile, src, ("en",), ratio_opts, 100)
+    assert h1 != h2

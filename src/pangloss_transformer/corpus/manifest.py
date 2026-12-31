@@ -84,6 +84,12 @@ def compute_sha256(path: Path) -> str:
     raise FileNotFoundError(f"Path does not exist for hashing: {path}")
 
 
+def _parse_bool(value: Any, field_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError(f"Manifest field {field_name!r} must be a boolean, got {value!r}.")
+    return value
+
+
 @dataclass(frozen=True)
 class CorpusManifest:
     """Reproducible metadata record for a fetched corpus snapshot."""
@@ -145,7 +151,7 @@ class CorpusManifest:
             source=str(data["source"]),
             revision=str(data["revision"]),
             license=str(data["license"]),
-            share_alike=bool(data["share_alike"]),
+            share_alike=_parse_bool(data["share_alike"], "share_alike"),
             languages=[str(lang) for lang in data["languages"]],
             excluded_families=[str(fam) for fam in data["excluded_families"]],
             sentence_counts={str(k): int(v) for k, v in data["sentence_counts"].items()},
@@ -158,7 +164,7 @@ class CorpusManifest:
                 str(lang): {str(sk): int(sv) for sk, sv in splits.items()}
                 for lang, splits in (data.get("split_counts") or {}).items()
             },
-            dry_run=bool(data.get("dry_run", False)),
+            dry_run=_parse_bool(data.get("dry_run", False), "dry_run"),
         )
 
 

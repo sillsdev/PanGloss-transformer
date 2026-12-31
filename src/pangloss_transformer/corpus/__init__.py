@@ -32,6 +32,7 @@ from .registry import (
     is_license_share_alike,
     load_exclude_policy,
     load_profile,
+    merge_exclude_policies,
     validate_profile,
     validate_source,
 )
@@ -60,6 +61,7 @@ __all__ = [
     "is_license_share_alike",
     "load_exclude_policy",
     "load_profile",
+    "merge_exclude_policies",
     "normalize_text",
     "read_manifest",
     "validate_profile",

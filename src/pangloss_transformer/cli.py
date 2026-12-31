@@ -106,6 +106,7 @@ def _cmd_corpus_fetch(args: argparse.Namespace) -> int:
         dry_run=bool(args.dry_run),
         languages=_parse_csv(args.languages),
         sources=_parse_csv(args.sources),
+        include_opt_in=bool(args.include_opt_in),
         max_sentences_per_lang=args.max_sentences_per_lang,
         local_fixtures_dir=Path(args.local_fixtures_dir) if args.local_fixtures_dir else None,
     )
@@ -119,6 +120,14 @@ def _cmd_corpus_fetch(args: argparse.Namespace) -> int:
         return 1
 
     mode = "dry-run" if options.dry_run else "fetch"
+    fetched_ids = {item.corpus_id for item in results}
+    if not options.sources and not options.include_opt_in:
+        for src in profile.sources:
+            if src.opt_in and src.corpus_id not in fetched_ids:
+                print(
+                    f"SKIP [opt-in]: {src.corpus_id} "
+                    "(pass --include-opt-in or --sources to enable)"
+                )
     for item in results:
         print(
             f"OK [{mode}]: {item.corpus_id} -> {item.manifest_path} "
@@ -199,6 +208,11 @@ def build_parser() -> argparse.ArgumentParser:
     fetch_parser.add_argument(
         "--sources",
         help="Optional comma-separated corpus IDs to process.",
+    )
+    fetch_parser.add_argument(
+        "--include-opt-in",
+        action="store_true",
+        help="Include opt-in sources (such as MorphyNet) that are skipped by default.",
     )
     fetch_parser.add_argument(
         "--max-sentences-per-lang",

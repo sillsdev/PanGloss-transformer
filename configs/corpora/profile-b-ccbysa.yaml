@@ -102,6 +102,9 @@ sources:
     languages:
       - is
     max_sentences_per_lang: 50000
+    options:
+      files:
+        is: is_icepahc-ud-train.conllu
 
   ud-finnish-tdt:
     handler: ud_conllu
@@ -114,6 +117,9 @@ sources:
     languages:
       - fi
     max_sentences_per_lang: 20000
+    options:
+      files:
+        fi: fi_tdt-ud-train.conllu
 
   ud-romanian-rrt:
     handler: ud_conllu
@@ -126,6 +132,9 @@ sources:
     languages:
       - ro
     max_sentences_per_lang: 10000
+    options:
+      files:
+        ro: ro_rrt-ud-train.conllu
 
   ud-croatian-set:
     handler: ud_conllu
@@ -138,13 +147,16 @@ sources:
     languages:
       - hr
     max_sentences_per_lang: 10000
+    options:
+      files:
+        hr: hr_set-ud-train.conllu
 
   morphynet:
     handler: morphynet
     source: kbatsuren/MorphyNet
     revision: main
     domain: derivational-inflectional
-    license: CC-BY-SA-3.0
+    license: CC-BY-SA-4.0
     license_note: Opt-in only; filters out tur and all excluded families at load time
     share_alike: true
     weight: 0.10
@@ -158,9 +170,10 @@ sources:
       - fi
       - hu
       - pl
-      - hr
-      - lt
-      - el
       - es
-      - ro
     max_sentences_per_lang: 200000
+    options:
+      subsets:
+        - inflectional
+        - derivational
+      url_template: "https://raw.githubusercontent.com/{source}/{revision}/{lang3}/{lang3}.{subset}.v1.tsv"

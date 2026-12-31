@@ -7,6 +7,8 @@ version: 1
 excluded_families:
   bantu:
     - swh
+    - swa
+    - swc
     - sw
     - zul
     - zu
@@ -85,6 +87,7 @@ excluded_families:
     - bra
   austronesian:
     - ceb
+    - fil
     - ind
     - id
     - tgl
