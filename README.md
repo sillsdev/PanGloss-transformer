@@ -1,24 +1,28 @@
 # PanGloss-transformer
 
 This repository holds the Python and PyTorch training, fine-tuning, and binary export
-pipeline for the compact masked-morpheme transformer (internally identified as
-`C43_192`, a 4-layer, 192-dimension model with rotary position embeddings and SwiGLU
-feed-forward layers that takes roughly 2.3 MiB after 8-bit quantization). It trains
-on shared grammatical representations called PanGloss-U v2 and writes compact binary
-files (`PGMLM1` for a single target language, and planned `PGBASE1` for a reusable
-multilingual base model) that pure-Rust
-[`sillsdev/PanGloss`](https://github.com/sillsdev/PanGloss) loads at runtime.
+pipeline for the compact masked-morpheme transformer (a 4-layer, 192-dimension model
+with rotary position embeddings and SwiGLU feed-forward layers that takes roughly
+2.3 MiB after 8-bit quantization). It trains on shared grammatical representations
+called PanGloss-U v2 and writes compact binary files (`PGMLM1` v1 and `MLV1` v1 for a
+single target language, plus planned `PGBASE1` for a reusable multilingual base model)
+that pure-Rust [`sillsdev/PanGloss`](https://github.com/sillsdev/PanGloss) loads at
+runtime.
 
-> Status: scaffold (`v0.1.0`). Pipeline code will be copied over once the initial
-> six-language pretraining run and validation checks finish. See
-> [docs/PROVENANCE.md](docs/PROVENANCE.md).
+Active implementation status: core schema, universal enhancer, pretraining, cooldown,
+fine-tuning, Leipzig gloss bridge, Rust-accelerated `pg-fast-shard` sharding,
+`pg-transformer export --pgpack` (`PGMLM1` v1 + `MLV1` v1 release bundles and header
+restamping), batched `MuonV2` optimizer, and English-gloss root seeding (`#21`,
+`en-x-unique` resolver and qualifier codec) are landed on `main` and covered by CPU
+unit tests. See [docs/PROVENANCE.md](docs/PROVENANCE.md) for extraction criteria and
+runtime-only dataset licensing.
 
 ## Three-repository boundary
 
 | Repository | Stack | Owns | Boundaries |
 | --- | --- | --- | --- |
 | [`sillsdev/PanGloss`](https://github.com/sillsdev/PanGloss) | Pure Rust (zero Python; narrow, audited `unsafe` code only where required, such as SIMD intrinsics in `pg-morphlm`) | `pg-morphlm` 8-bit SIMD inference, `.pgpack` `MLM1` packaging, `pg-service`, `pg-train` (deploy gate, `attach-mlm`, planned `PGBASE1` fine-tuner) | No Python, PyTorch, HuggingFace, LaBSE, spaCy, or pretraining corpora |
-| `sillsdev/PanGloss-transformer` | Python 3.11+, PyTorch, `uv` | PanGloss-U v2 schema and mappers (UD, SMOR, opt-in MorphyNet, Leipzig glosses), permissive corpus sharding, LaBSE root seeding, warmup-stable-decay (WSD) pretraining and fine-tuning, `PGMLM1`/`PGBASE1` export and evaluation | No `.fwdata` XML, FLEx/LCM, Motif grammar rules, LLM prompts, or private corpora and weights |
+| `sillsdev/PanGloss-transformer` | Python 3.11+, PyTorch, `uv`, optional Rust `pg-fast-shard` | PanGloss-U v2 schema and Leipzig bridge, permissive corpus sharding (`pg-fast-shard`), English-gloss root seeding, warmup-stable-decay (WSD) pretraining and anchored fine-tuning, `PGMLM1`/`MLV1` export (planned `PGBASE1`) | No `.fwdata` XML, FLEx/LCM, Motif grammar rules, LLM prompts, or private corpora and weights |
 | `linguistic-assistant` | Python and LLM orchestration | Grammar induction, gloss auditing, FLEx/Motif workflows, historical research archive | Consumes this repository as a pinned dependency after cutover |
 
 Here LaBSE (Language-Agnostic BERT Sentence Embedding) provides initial meaning
@@ -27,19 +31,20 @@ holds a steady plateau so short cooldown branches can fork off cheaply, and Leip
 glosses are standard interlinear morpheme labels such as `PL`, `1SG`, `PAST`, and
 `CAUS`.
 
-## Planned package layout
+## Package layout
 
 ```text
 src/pangloss_transformer/
 ├── __init__.py
-├── cli.py              # pg-transformer {fetch,shards,labse,pretrain,cooldown,finetune,export,eval}
-├── schema/             # PanGloss-U v2 vocabularies (UPOS_21, UFEAT_V2, USLOT_12, UORD_11) and MSR v1 reader
-├── mappers/            # UD, SMOR, Leipzig-to-feature bridge, opt-in MorphyNet peeler, PanGloss MSR
-├── data/               # License and leakage checks, Europarl fetcher, shard builder, LaBSE table, target dataset
-├── models/             # MorphVocab, compact masked-morpheme transformer, universal wrapper, MuonV2/AdamW
-├── train/              # Fast CUDA helpers, WSD pretraining, cooldown branches, anchored fine-tuning
-├── export/             # PGMLM1 v1 serializer/quantizer/validator and planned PGBASE1 packager
-└── eval/               # Target marginal, unseen-root, and derivational probes; planned MultiBLiMP PLL
+├── cli.py              # pg-transformer {corpus,fast-shard,export}
+├── corpus/             # Profile configs, license/leakage guardrails, manifest schema, fetcher
+├── export/             # PGMLM1 v1 serializer/restamper, .pgpack META hash reader, MLV1 v1 JSON
+├── fast_parse/         # PanGloss-U v2 sharding pipeline, Rust frontend bridge, spaCy GPU port
+├── models/             # MorphVocab, compact masked-morpheme transformer, universal enhancer
+├── schema/             # PanGloss-U v2 vocabularies (UPOS_21, UFEAT_V2, USLOT_12, UORD_11) and Leipzig bridge
+├── semantics/          # Torch-free en-x-unique gloss resolver, qualifier codec, gloss seeding
+└── train/              # WSD pretraining, cooldown, anchored fine-tuning, batched MuonV2
+rust/pg-fast-shard/     # Zero-dependency Rust tokenizer/hasher/safetensors shard front-end
 ```
 
 ## Quickstart
@@ -53,10 +58,19 @@ uv sync --extra dev
 # Optional extras for pretraining or evaluation
 uv sync --extra pretrain --extra eval --extra dev
 
-# Check the CLI and run smoke tests
+# Check the CLI (torch-free) and run tests and linting
 uv run pg-transformer --version
-uv run ruff check
-uv run pytest
+uv run pg-transformer export --help
+uv run ruff check src tests
+uv run pytest -q
+```
+
+Example release export against a `.pgpack` v2 file (reads `META.semanticHash` directly
+and writes `<lang>_<variant>.<dtype>.pgmlm1`, `<lang>_<variant>.mlv1.json`, and
+`manifest.json`):
+
+```bash
+uv run pg-transformer export --ckpt model.pt --pgpack lang.pgpack --out-dir dist/ --lang swh
 ```
 
 No corpora, lexicons, or model checkpoints are checked into git. See

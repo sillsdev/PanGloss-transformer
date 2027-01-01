@@ -11,7 +11,7 @@ are linked here so both repositories stay consistent.
 | --- | --- | --- |
 | [0001](0001-pangloss-u-v2-universal-schema.md) | PanGloss-U v2 universal morphology schema | Accepted |
 | [0002](0002-universal-c43-algebraic-pgmlm1-collapse.md) | Compact masked-morpheme transformer and algebraic `PGMLM1` collapse | Accepted |
-| [0003](0003-leipzig-ufeat-bridge-and-unseen-root-anchor.md) | Leipzig-to-feature bridge, active-feature masking, and unseen-root anchoring | Proposed |
+| [0003](0003-leipzig-ufeat-bridge-and-unseen-root-anchor.md) | Leipzig-to-feature bridge, active-feature masking, and unseen-root anchoring | Accepted |
 | [0004](0004-three-repo-boundary-and-mit-hygiene.md) | Three-repository boundary and public MIT hygiene | Accepted |
 | [0005](0005-long-term-goals-and-research-roadmap.md) | Long-term goals, execution order, and publication benchmarks | Accepted |
 

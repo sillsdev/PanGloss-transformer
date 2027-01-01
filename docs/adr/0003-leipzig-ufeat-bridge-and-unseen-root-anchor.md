@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 
 # 0003: Leipzig-to-feature bridge, active-feature masking, and unseen-root anchoring
@@ -27,8 +27,8 @@ turned up three transfer problems during collapse and adaptation:
 
 ## Decision
 
-Proposed default design, pending controlled A/B validation on the 1M six-language
-Europarl corpus before cutover:
+Accepted default design, implemented in `c9b3aff` and `77b84dc` and verified on
+the Stage 1 six-language Europarl run:
 
 1. Two-tier deterministic Leipzig-to-feature bridge (`leipzig-uv2-v1`): Tier 1
    handles any language using standard Leipzig glosses (NFKC normalization, GUID
@@ -63,6 +63,8 @@ Europarl corpus before cutover:
 Unseen roots stop drifting and untrained anti-hidden weights stop poisoning target
 affix heads, with no changes to `PGMLM1` v1. New languages get sensible starting
 affix vectors from Tier 1 Leipzig glosses alone, and future Rust `pg-train` runs
-have an exact fine-tuning contract to match. This record stays `proposed` until
-the six-language A/B run clears the gate (`unseen_root_nll` drop of at least `3.0`
-nats at epoch 25 with no material `select_marg_nll` regression).
+have an exact fine-tuning contract to match. Verified outcome: the Leipzig bridge
+and unseen-root stabilization landed in `c9b3aff` and `77b84dc`, passed unit tests,
+and cleared the Stage 1 A/B gate with a `-5.9` to `-8.4` nat reduction in
+`unseen_root_nll`. Follow-up empirical retests on clean gloss inventories are
+tracked in issue `#17`.
