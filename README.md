@@ -12,10 +12,31 @@ runtime.
 Active implementation status: core schema, universal enhancer, pretraining, cooldown,
 fine-tuning, Leipzig gloss bridge, Rust-accelerated `pg-fast-shard` sharding,
 `pg-transformer export --pgpack` (`PGMLM1` v1 + `MLV1` v1 release bundles and header
-restamping), batched `MuonV2` optimizer, and English-gloss root seeding (`#21`,
+restamping), `pg-transformer pull-base` / `export-base` (`models/registry.json`,
+delta-stripped `.safetensors`, zero Git LFS), batched `MuonV2` optimizer,
+programmatic spaCy license gating, and English-gloss root seeding (`#21`,
 `en-x-unique` resolver and qualifier codec) are landed on `main` and covered by CPU
 unit tests. See [docs/PROVENANCE.md](docs/PROVENANCE.md) for extraction criteria and
 runtime-only dataset licensing.
+
+## Main goals
+
+Long-term work is ordered into three milestones (see [ADR 0005](docs/adr/0005-long-term-goals-and-research-roadmap.md)):
+
+1. **Compact offline enhancer for PanGloss releases (`#4`, active):** ship a
+   `~3 MB` INT8 (`base` default) and opt-in `~7 MB` (`large`) universal
+   masked-morpheme enhancer for contextual spell checking and reading
+   disambiguation in pure-Rust `sillsdev/PanGloss`, backed by canonical
+   delta-stripped `.safetensors` / `PGBASE1` base models distributed through
+   GitHub Releases and Hugging Face Hub (`models/registry.json`, zero Git LFS).
+2. **Morpheme-bundle translation vs fine-tuning NLLB-200 1.3B (`#7`, next):**
+   evaluate factored `PanGloss-U v2` encoders paired with compact pretrained
+   English decoders head-to-head against fine-tuned NLLB-200 1.3B on FLORES-200
+   and NLLB-unseen languages once Goal 1's Stage 2 base ships.
+3. **Public arXiv papers and reproducible benchmarks (`#25`, ongoing):**
+   publish Paper 1 on the 3 MB offline universal enhancer (speller lifts, blind
+   reading disambiguation, MultiBLiMP/BabyLM against size-matched BPE, and honest
+   negative controls) followed by Paper 2 on morpheme-bundle translation.
 
 ## Three-repository boundary
 
@@ -36,10 +57,10 @@ glosses are standard interlinear morpheme labels such as `PL`, `1SG`, `PAST`, an
 ```text
 src/pangloss_transformer/
 ├── __init__.py
-├── cli.py              # pg-transformer {corpus,fast-shard,export}
+├── cli.py              # pg-transformer {corpus,fast-shard,export,export-base,pull-base}
 ├── corpus/             # Profile configs, license/leakage guardrails, manifest schema, fetcher
-├── export/             # PGMLM1 v1 serializer/restamper, .pgpack META hash reader, MLV1 v1 JSON
-├── fast_parse/         # PanGloss-U v2 sharding pipeline, Rust frontend bridge, spaCy GPU port
+├── export/             # PGMLM1 v1 serializer/restamper, .pgpack META hash reader, MLV1 v1 JSON, base bundles
+├── fast_parse/         # PanGloss-U v2 sharding pipeline, spaCy license gate, Rust frontend bridge, spaCy GPU port
 ├── models/             # MorphVocab, compact masked-morpheme transformer, universal enhancer
 ├── schema/             # PanGloss-U v2 vocabularies (UPOS_21, UFEAT_V2, USLOT_12, UORD_11) and Leipzig bridge
 ├── semantics/          # Torch-free en-x-unique gloss resolver, qualifier codec, gloss seeding

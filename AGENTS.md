@@ -6,8 +6,32 @@ Read [README.md](README.md) and [docs/adr/README.md](docs/adr/README.md) first.
 ## Scope & Hard Walls
 
 This is a **public, MIT-licensed** Python/PyTorch repository containing the
-`PanGloss-U v2` schema, mappers, `UniversalC43` pretraining/fine-tuning pipeline,
-evaluation harnesses, and `PGMLM1`/`PGBASE1` exporters.
+`PanGloss-U v2` schema, mappers, universal masked-morpheme pretraining and
+fine-tuning pipeline, evaluation harnesses, and `PGMLM1`/`MLV1`/`PGBASE1`
+exporters.
+
+## Main Goals (Ordered, ADR 0005)
+
+Work and prioritize in strict order unless the maintainer explicitly reorders:
+
+1. **Goal 1 (Now): Compact offline enhancer for `sillsdev/PanGloss` releases (`#4`).**
+   Ship a `~3 MB` INT8 (`base` default) and opt-in `~7 MB` (`large`) universal
+   masked-morpheme enhancer (`PGMLM1` v1 + `MLV1` v1, plus `PGBASE1` for local
+   `pg-train` fine-tuning) for contextual spell checking and contextual reading
+   disambiguation. Distribute canonical pretrained bases as delta-stripped
+   `.safetensors` + `.pgbase1` via GitHub Releases and Hugging Face Hub pinned in
+   `models/registry.json` (`pg-transformer pull-base`), never Git LFS (`#23`).
+2. **Goal 2 (Next): Morpheme-bundle translation head-to-head vs fine-tuning NLLB-200 1.3B (`#7`).**
+   Compare factored `PanGloss-U v2` encoders + compact pretrained English decoders
+   against 3-seed fine-tuned NLLB-200 1.3B on FLORES-200 (`swh`, `tur`, `ceb`) and
+   an NLLB-unseen language arm (`sme`), after Goal 1's Stage 2 base ships (`#11`, `#19`).
+3. **Goal 3 (Ongoing): Public arXiv papers and reproducible benchmarks (`#25`).**
+   Split into **Paper 1** (3 MB offline universal enhancer, ready first: 6-language
+   CPU speller, pre-registered blind reading disambiguation, MultiBLiMP/BabyLM vs
+   size-matched BPE, Stage 2 ablations, honest negative controls) and **Paper 2**
+   (morpheme-bundle translation vs NLLB-200 1.3B, after Goal 2).
+
+### Boundaries
 
 - **Never** add `.fwdata` XML handling, FLEx/LCM dependencies, Motif grammar rules,
   LLM prompts, or dependencies on `linguistic-assistant`.
