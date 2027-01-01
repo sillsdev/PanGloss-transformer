@@ -99,6 +99,21 @@ def test_load_minimal_pairs_jsonl_and_tsv(tmp_path: Path) -> None:
     ]
 
 
+def test_load_minimal_pairs_tsv_preserves_literal_leading_quotes(tmp_path: Path) -> None:
+    tsv_path = tmp_path / "quotes.tsv"
+    tsv_path.write_text(
+        "sentence_good\tsentence_bad\tphenomenon\n"
+        '"The cat sleeps.\tThe cat sleep.\tagr\n'
+        'Dogs "run" fast.\tDogs "runs" fast.\tagr\n',
+        encoding="utf-8",
+    )
+    loaded = load_minimal_pairs(tsv_path)
+    assert loaded == [
+        MinimalPair('"The cat sleeps.', "The cat sleep.", "agr", None, None),
+        MinimalPair('Dogs "run" fast.', 'Dogs "runs" fast.', "agr", None, None),
+    ]
+
+
 def test_load_minimal_pairs_validation(tmp_path: Path) -> None:
     unknown_ext = tmp_path / "pairs.txt"
     unknown_ext.write_text("", encoding="utf-8")

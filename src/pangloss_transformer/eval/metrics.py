@@ -80,7 +80,11 @@ class ParetoRow:
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("ParetoRow.name must be a non-empty string")
-        if isinstance(self.int8_bytes, bool) or self.int8_bytes < 0:
+        if (
+            isinstance(self.int8_bytes, bool)
+            or not isinstance(self.int8_bytes, int)
+            or self.int8_bytes < 0
+        ):
             raise ValueError("ParetoRow.int8_bytes must be a non-negative integer")
         if (
             isinstance(self.cpu_latency_ms, bool)

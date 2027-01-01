@@ -221,6 +221,10 @@ def test_pareto_row_validation() -> None:
     with pytest.raises(ValueError):
         ParetoRow(name="x", int8_bytes=-1, cpu_latency_ms=1.0)
     with pytest.raises(ValueError):
+        ParetoRow(name="x", int8_bytes=1.5, cpu_latency_ms=1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        ParetoRow(name="x", int8_bytes=True, cpu_latency_ms=1.0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
         ParetoRow(name="x", int8_bytes=100, cpu_latency_ms=float("inf"))
     with pytest.raises(ValueError):
         ParetoRow(name="x", int8_bytes=100, cpu_latency_ms=1.0, held_out_nll=float("inf"))

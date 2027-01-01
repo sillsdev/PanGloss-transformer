@@ -192,7 +192,7 @@ def load_minimal_pairs(
         return pairs
 
     with file_path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh, delimiter="\t")
+        reader = csv.DictReader(fh, delimiter="\t", quoting=csv.QUOTE_NONE)
         if reader.fieldnames is None:
             return []
         fieldnames = set(reader.fieldnames)
