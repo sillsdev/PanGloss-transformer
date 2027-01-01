@@ -453,6 +453,30 @@ def _validate_pgbase1_tensors(
     _check_shape(tensors, "head.ufeat_b", config.n_ufeat, 1)
 
 
+def _require_positive_finite_float(
+    metadata: Mapping[str, Any],
+    key: str,
+    *,
+    min_value: float = 0.0,
+    inclusive: bool = False,
+) -> float:
+    if key not in metadata:
+        raise ValueError(f"PGBASE1 metadata missing required {key!r}")
+    val = metadata[key]
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise ValueError(
+            f"PGBASE1 metadata {key!r} must be a finite number, got {type(val).__name__}"
+        )
+    fval = float(val)
+    if not math.isfinite(fval):
+        raise ValueError(f"PGBASE1 metadata {key!r} must be finite, got {val!r}")
+    if inclusive and fval < min_value:
+        raise ValueError(f"PGBASE1 metadata {key!r}={fval} must be >= {min_value}")
+    if not inclusive and fval <= min_value:
+        raise ValueError(f"PGBASE1 metadata {key!r}={fval} must be > {min_value}")
+    return fval
+
+
 def _validate_metadata(metadata: Mapping[str, Any], config: PGBASE1Config) -> None:
     validate_schema_identity(
         metadata.get("schema_version"),
@@ -467,6 +491,8 @@ def _validate_metadata(metadata: Mapping[str, Any], config: PGBASE1Config) -> No
         raise ValueError(
             f"PGBASE1 metadata missing required schema_digest={SCHEMA_DIGEST!r}"
         )
+    _require_positive_finite_float(metadata, "rope_base", min_value=1.0, inclusive=True)
+    _require_positive_finite_float(metadata, "norm_eps", min_value=0.0, inclusive=False)
     _normalize_counts(
         metadata.get("ufeat_counts"),
         expected_len=config.n_ufeat,
@@ -652,8 +678,12 @@ def parse_pgbase1(source: Path | str | bytes | bytearray | memoryview) -> PGBASE
     if not isinstance(metadata, dict):
         raise ValueError("PGBASE1 metadata JSON chunk must be an object")
 
-    rope_base = float(metadata.get("rope_base", 10000.0))
-    norm_eps = float(metadata.get("norm_eps", DEFAULT_NORM_EPS))
+    rope_base = _require_positive_finite_float(
+        metadata, "rope_base", min_value=1.0, inclusive=True
+    )
+    norm_eps = _require_positive_finite_float(
+        metadata, "norm_eps", min_value=0.0, inclusive=False
+    )
 
     config = PGBASE1Config(
         d_model=d_model,
@@ -741,6 +771,16 @@ def validate_pgbase1(
             f"PGBASE1 schema_digest mismatch: expected {expected_schema_digest.hex()}, "
             f"got {arch.schema_digest.hex()}"
         )
+    for field_name, got, expected in (
+        ("n_upos", arch.config.n_upos, UPOS_VOCAB_SIZE),
+        ("n_ufeat", arch.config.n_ufeat, UFEAT_V2_DIM),
+        ("n_uslot", arch.config.n_uslot, USLOT_VOCAB_SIZE),
+        ("n_uord", arch.config.n_uord, UORD_VOCAB_SIZE),
+    ):
+        if got != expected:
+            raise ValueError(
+                f"PGBASE1 {field_name}={got} disagrees with canonical schema size {expected}"
+            )
     _validate_metadata(arch.metadata, arch.config)
     _validate_pgbase1_tensors(arch.config, arch.tensors)
     return arch
@@ -876,6 +916,44 @@ def generate_pgbase1_parity_fixture(
         dtype=dtype,
         validate=True,
     )
+
+    # Reload weights directly from the exported archive so parity_expected.json
+    # matches the exact stored (e.g. dequantized fp16) PGBASE1 weights.
+    exported = validate_pgbase1(pgbase_path)
+    with torch.no_grad():
+        ex_t = {k: torch.from_numpy(v.to_f32()) for k, v in exported.tensors.items()}
+        model.W_sem_out.weight.copy_(ex_t["emb.w_sem_out"])
+        model.E_upos.weight.copy_(ex_t["emb.upos"])
+        model.E_root_upos.weight.copy_(ex_t["emb.root_upos"])
+        model.E_ufeat.weight.copy_(ex_t["emb.ufeat"])
+        model.E_uslot.weight.copy_(ex_t["emb.uslot"])
+        model.E_uord.weight.copy_(ex_t["emb.uord"])
+        model.E_mask.copy_(ex_t["emb.mask"])
+        model.emb_norm.weight.copy_(ex_t["emb.norm"])
+        for i in range(cfg.n_layers):
+            p = f"layer.{i}"
+            blk = model.blocks[i]
+            blk.norm1.weight.copy_(ex_t[f"{p}.norm1"])
+            blk.self_attn.qkv.weight.copy_(ex_t[f"{p}.qkv"])
+            if (
+                cfg.qk_norm
+                and blk.self_attn.q_norm is not None
+                and blk.self_attn.k_norm is not None
+            ):
+                blk.self_attn.q_norm.weight.copy_(ex_t[f"{p}.q_norm"])
+                blk.self_attn.k_norm.weight.copy_(ex_t[f"{p}.k_norm"])
+            blk.self_attn.out.weight.copy_(ex_t[f"{p}.o_proj"])
+            blk.norm2.weight.copy_(ex_t[f"{p}.norm2"])
+            w1, w3 = ex_t[f"{p}.w_gate_up"].chunk(2, dim=0)
+            blk.ffn.w1.weight.copy_(w1)
+            blk.ffn.w3.weight.copy_(w3)
+            blk.ffn.w2.weight.copy_(ex_t[f"{p}.w_down"])
+        model.final_norm.weight.copy_(ex_t["final_norm"])
+        model.root_proj.weight.copy_(ex_t["head.root_proj_w"])
+        model.upos_head.weight.copy_(ex_t["head.upos_w"])
+        model.upos_head.bias.copy_(ex_t["head.upos_b"])
+        model.ufeat_head.weight.copy_(ex_t["head.ufeat_w"])
+        model.ufeat_head.bias.copy_(ex_t["head.ufeat_b"])
 
     # Deterministic inputs: batch=2, seq_len=4, k_aff=2, max_feats=2.
     upos_id = np.array([[2, 11, 19, 3], [2, 11, 0, 0]], dtype=np.int64)

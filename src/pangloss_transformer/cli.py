@@ -441,7 +441,7 @@ def _cmd_export_base(args: argparse.Namespace) -> int:
             from .export.pgbase1 import export_pgbase1
 
             pgbase_out = bundle_dir / f"{manifest['name']}.pgbase1"
-            export_pgbase1(bundle_dir, pgbase_out, dtype=args.dtype, validate=True)
+            export_pgbase1(args.ckpt, pgbase_out, dtype=args.dtype, validate=True)
             summary["pgbase1_out"] = str(pgbase_out)
             summary["pgbase1_bytes"] = pgbase_out.stat().st_size
         print(json.dumps(summary, indent=2))

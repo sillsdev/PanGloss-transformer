@@ -366,6 +366,42 @@ def test_pgbase1_validation_rejects_corruption_and_invalid_inputs() -> None:
     with pytest.raises(ValueError, match="ufeat_counts length mismatch"):
         serialize_pgbase1(pb_cfg, tensors, ufeat_counts=[1, 2, 3])
 
+    # Rejects non-canonical vocab sizes in header (n_upos, n_ufeat, n_uslot, n_uord).
+    for offset, bad_val, label in (
+        (64, UPOS_VOCAB_SIZE + 1, "n_upos"),
+        (68, UFEAT_V2_DIM + 1, "n_ufeat"),
+        (72, USLOT_VOCAB_SIZE + 1, "n_uslot"),
+        (76, UORD_VOCAB_SIZE + 1, "n_uord"),
+    ):
+        mutated = _re_sign_sha256(good[:offset] + struct.pack("<I", bad_val) + good[offset + 4 :])
+        with pytest.raises(ValueError, match=f"PGBASE1 {label}="):
+            validate_pgbase1(mutated)
+
+    # Rejects missing, None, bool, non-numeric, non-finite, or out-of-range rope_base/norm_eps.
+    def _rebuild_with_meta(mutator: Any) -> bytes:
+        hdr = good[:92]
+        (meta_len,) = struct.unpack_from("<I", good, 92)
+        meta_obj = json.loads(good[96 : 96 + meta_len].decode("utf-8"))
+        mutator(meta_obj)
+        new_meta = json.dumps(meta_obj, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        rest = good[96 + meta_len : -32]
+        body = hdr + struct.pack("<I", len(new_meta)) + new_meta + rest
+        return body + hashlib.sha256(body).digest()
+
+    for label, mutator in (
+        ("missing rope_base", lambda m: m.pop("rope_base")),
+        ("missing norm_eps", lambda m: m.pop("norm_eps")),
+        ("rope_base=None", lambda m: m.__setitem__("rope_base", None)),
+        ("norm_eps=True", lambda m: m.__setitem__("norm_eps", True)),
+        ("rope_base=str", lambda m: m.__setitem__("rope_base", "10000")),
+        ("rope_base<1", lambda m: m.__setitem__("rope_base", 0.5)),
+        ("norm_eps<=0", lambda m: m.__setitem__("norm_eps", 0.0)),
+    ):
+        bad_meta_blob = _rebuild_with_meta(mutator)
+        with pytest.raises(ValueError, match="PGBASE1 metadata"):
+            parse_pgbase1(bad_meta_blob)
+        assert label
+
 
 def test_export_base_cli_pgbase1_from_bundle_dir_is_torch_free(tmp_path: Path) -> None:
     cfg, sd = _synthetic_universal_state(qk_norm=True)
@@ -410,12 +446,15 @@ def test_export_base_cli_pgbase1_from_bundle_dir_is_torch_free(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("qk_norm", [True, False])
+@pytest.mark.parametrize("dtype", ["fp32", "fp16"])
 def test_pgbase1_parity_fixture_matches_numpy_reference(
-    tmp_path: Path, qk_norm: bool
+    tmp_path: Path, qk_norm: bool, dtype: str
 ) -> None:
     pytest.importorskip("torch")
-    fixture_dir = tmp_path / f"fixture_qk_{qk_norm}"
-    pgbase_path, parity_path = generate_pgbase1_parity_fixture(fixture_dir, qk_norm=qk_norm)
+    fixture_dir = tmp_path / f"fixture_qk_{qk_norm}_{dtype}"
+    pgbase_path, parity_path = generate_pgbase1_parity_fixture(
+        fixture_dir, qk_norm=qk_norm, dtype=dtype
+    )
 
     assert pgbase_path.name == "tiny_base.pgbase1"
     assert parity_path.name == "parity_expected.json"
@@ -426,10 +465,12 @@ def test_pgbase1_parity_fixture_matches_numpy_reference(
     assert arch.config.d_ff == 64
     assert arch.config.sem_dim == 64
     assert arch.config.qk_norm is qk_norm
+    assert arch.config.dtype == dtype
 
     parity = json.loads(parity_path.read_text(encoding="utf-8"))
     assert parity["format"] == "pgbase1-parity-v1"
     assert parity["qk_norm"] is qk_norm
+    assert parity["dtype"] == dtype
     assert parity["schema_digest"] == SCHEMA_DIGEST
 
     got = _numpy_forward_from_pgbase1(arch, parity["inputs"])
@@ -458,6 +499,17 @@ def test_export_base_cli_pgbase1_from_pt_checkpoint(tmp_path: Path) -> None:
         n_roots=8,
     )
     model = UniversalMorphEnhancer(cfg)
+    # Assign 1D values that cannot be represented exactly in fp16 to verify
+    # export-base --dtype fp16 --pgbase1 preserves full F32 precision in PGBASE1.
+    with torch.no_grad():
+        model.emb_norm.weight[0] = 1.0001234
+        model.E_mask[0] = 0.12345679
+        model.upos_head.bias[0] = 0.000123456
+    orig_norm0 = float(model.emb_norm.weight[0].item())
+    orig_mask0 = float(model.E_mask[0].item())
+    orig_bias0 = float(model.upos_head.bias[0].item())
+    assert float(np.float16(orig_norm0)) != orig_norm0
+
     ckpt_path = tmp_path / "stage2.pt"
     torch.save(
         {
@@ -493,3 +545,6 @@ def test_export_base_cli_pgbase1_from_pt_checkpoint(tmp_path: Path) -> None:
     assert arch.config.sem_dim == 64
     assert "delta_root" not in arch.tensors
     assert "W_sem_64.weight" not in arch.tensors
+    assert float(arch.tensors["emb.norm"].to_f32()[0]) == orig_norm0
+    assert float(arch.tensors["emb.mask"].to_f32()[0]) == orig_mask0
+    assert float(arch.tensors["head.upos_b"].to_f32()[0]) == orig_bias0
