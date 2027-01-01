@@ -21,6 +21,7 @@ CLI example::
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 import math
@@ -63,6 +64,20 @@ MAX_WORKSPACE_BYTES = 128 * 1024 * 1024
 
 DEFAULT_NORM_EPS = 1e-6
 ZERO_HASH = b"\x00" * 32
+
+# .pgpack container v2 framing constants (matching pg-pack/src/format/v2.rs).
+_PGPACK_MAGIC = b"PGLOPACK"
+_PGPACK_VERSION_V2 = 2
+_PGPACK_MAX_SECTIONS_V2 = 16
+_PGPACK_HEADER_PREFIX_LEN = 16  # magic[8] + version u32 + section_count u32
+_PGPACK_DIR_ENTRY_LEN = 24  # tag[4] + flags u32 + offset u64 + len u64
+_PGPACK_DIGEST_LEN = 32
+_PGPACK_FLAG_GZIP = 1 << 0
+_PGPACK_TAG_META = b"META"
+
+# Byte offset of grammar_hash within PGMLM1 v1 header: magic[6] + version u16.
+_PGMLM1_GRAMMAR_HASH_OFFSET = 8
+_PGMLM1_HASH_LEN = 32
 
 
 @dataclass(frozen=True)
@@ -266,6 +281,144 @@ def resolve_vocab_hash(digest: str) -> bytes:
             f"got {digest!r}"
         )
     return decoded
+
+
+def read_pgpack_grammar_hash(pgpack_path: Path | str) -> bytes:
+    """Read the 32-byte ``META.semanticHash`` directly from a ``.pgpack`` v2 file.
+
+    Uses pure Python with zero Rust or PyTorch dependencies and matches the
+    container v2 layout in ``sillsdev/PanGloss`` (``pg-pack/src/format/v2.rs``).
+    """
+    data = Path(pgpack_path).read_bytes()
+    if len(data) < _PGPACK_HEADER_PREFIX_LEN + _PGPACK_DIGEST_LEN:
+        raise ValueError(f"truncated .pgpack file ({len(data)} bytes)")
+    magic = data[:8]
+    if magic != _PGPACK_MAGIC:
+        raise ValueError(f"invalid .pgpack magic: expected {_PGPACK_MAGIC!r}, got {magic!r}")
+    version, section_count = struct.unpack_from("<II", data, 8)
+    if version != _PGPACK_VERSION_V2:
+        raise ValueError(f"unsupported .pgpack version {version}: expected {_PGPACK_VERSION_V2}")
+    if section_count == 0 or section_count > _PGPACK_MAX_SECTIONS_V2:
+        raise ValueError(
+            f"invalid .pgpack section_count {section_count} "
+            f"(expected 1..={_PGPACK_MAX_SECTIONS_V2})"
+        )
+
+    header_end = _PGPACK_HEADER_PREFIX_LEN + section_count * _PGPACK_DIR_ENTRY_LEN
+    if len(data) < header_end + _PGPACK_DIGEST_LEN:
+        raise ValueError(
+            f"truncated .pgpack directory (need {header_end + _PGPACK_DIGEST_LEN}, "
+            f"got {len(data)})"
+        )
+    payload_end = len(data) - _PGPACK_DIGEST_LEN
+    expected_digest = data[payload_end:]
+    computed_digest = hashlib.sha256(data[:payload_end]).digest()
+    if computed_digest != expected_digest:
+        raise ValueError(".pgpack SHA-256 integrity digest mismatch")
+
+    meta_entry: tuple[int, int, int] | None = None
+    expected_offset = header_end
+    for i in range(section_count):
+        pos = _PGPACK_HEADER_PREFIX_LEN + i * _PGPACK_DIR_ENTRY_LEN
+        tag = data[pos : pos + 4]
+        flags, offset, length = struct.unpack_from("<IQQ", data, pos + 4)
+        if offset != expected_offset:
+            raise ValueError(
+                f"non-contiguous .pgpack section {tag!r}: expected offset {expected_offset}, "
+                f"got {offset}"
+            )
+        end = offset + length
+        if end > payload_end:
+            raise ValueError(f"truncated .pgpack section {tag!r}")
+        if tag == _PGPACK_TAG_META:
+            if meta_entry is not None:
+                raise ValueError("duplicate META section in .pgpack")
+            meta_entry = (flags, offset, end)
+        expected_offset = end
+
+    if expected_offset != payload_end:
+        raise ValueError(
+            f"unexpected trailing bytes in .pgpack ({payload_end - expected_offset} bytes)"
+        )
+    if meta_entry is None:
+        raise ValueError(".pgpack is missing required META section")
+
+    flags, start, end = meta_entry
+    if flags & ~_PGPACK_FLAG_GZIP:
+        raise ValueError(f"unsupported META section flags: {flags:#x}")
+    raw_meta = data[start:end]
+    if flags & _PGPACK_FLAG_GZIP:
+        try:
+            raw_meta = gzip.decompress(raw_meta)
+        except OSError as exc:
+            raise ValueError(f"corrupt gzip META section: {exc}") from exc
+
+    try:
+        meta_obj = json.loads(raw_meta.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid UTF-8 JSON in META section: {exc}") from exc
+    if not isinstance(meta_obj, Mapping):
+        raise ValueError("META section JSON must be an object")
+
+    raw_hash = meta_obj.get("semanticHash")
+    if not isinstance(raw_hash, str) or not raw_hash.strip():
+        raise ValueError("META section is missing required 'semanticHash' string")
+    decoded = decode_hex_32(raw_hash)
+    if decoded is None:
+        raise ValueError(
+            "META 'semanticHash' must be a valid 64-hex SHA-256 string "
+            f"(optional 'sha256:' prefix), got {raw_hash!r}"
+        )
+    return decoded
+
+
+def restamp_pgmlm1_grammar_hash(
+    src_path: Path | str,
+    dst_path: Path | str,
+    grammar_hash: bytes | str,
+) -> None:
+    """Replace the 32-byte ``grammar_hash`` header field of a ``PGMLM1`` v1 file.
+
+    Validates magic, version, header, and tensor payload with
+    :func:`parse_pgmlm1` both before and after patching.
+    """
+    if isinstance(grammar_hash, (bytes, bytearray, memoryview)):
+        new_hash = bytes(grammar_hash)
+        if len(new_hash) != _PGMLM1_HASH_LEN:
+            raise ValueError(
+                f"grammar_hash must be {_PGMLM1_HASH_LEN} bytes, got {len(new_hash)}"
+            )
+    elif isinstance(grammar_hash, str):
+        decoded = decode_hex_32(grammar_hash)
+        if decoded is None:
+            raise ValueError(
+                "grammar_hash must be a valid 64-hex SHA-256 string "
+                f"(optional 'sha256:' prefix), got {grammar_hash!r}"
+            )
+        new_hash = decoded
+    else:
+        raise TypeError(
+            f"grammar_hash must be bytes or str, got {type(grammar_hash).__name__}"
+        )
+
+    raw = Path(src_path).read_bytes()
+    before = parse_pgmlm1(raw)
+
+    patched = bytearray(raw)
+    patched[
+        _PGMLM1_GRAMMAR_HASH_OFFSET : _PGMLM1_GRAMMAR_HASH_OFFSET + _PGMLM1_HASH_LEN
+    ] = new_hash
+    out_bytes = bytes(patched)
+
+    after = parse_pgmlm1(out_bytes)
+    if after.grammar_hash != new_hash:
+        raise ValueError("restamped PGMLM1 grammar_hash verification failed")
+    if after.vocab_hash != before.vocab_hash:
+        raise ValueError("restamp unexpectedly altered PGMLM1 vocab_hash")
+
+    dest = Path(dst_path)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_bytes(out_bytes)
 
 
 def quantize_per_row_i8(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

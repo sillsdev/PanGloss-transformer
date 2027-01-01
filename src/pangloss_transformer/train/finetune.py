@@ -51,6 +51,8 @@ from ..models.vocab import (
 )
 from ..schema.leipzig_uv2 import LEIPZIG_BRIDGE_VERSION, map_pangloss_to_uv2_leipzig
 from ..schema.pangloss_u_v2 import UFEAT_V2_DIM, PanGlossUV2Inventory, map_pangloss_to_uv2
+from ..semantics.gloss_seeding import seed_root_embeddings_from_glosses
+from ..semantics.qualifier_codec import GlossVectorLookup
 
 logger = logging.getLogger(__name__)
 
@@ -1013,6 +1015,9 @@ def run_finetune(
     ufeat_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
     min_ufeat_count: int = 100,
     affix_compose: str | None = None,
+    gloss_lookup: GlossVectorLookup | Mapping[str, np.ndarray] | None = None,
+    root_glosses: Mapping[str, Any] | None = None,
+    overwrite_gloss_seeds: bool = False,
     eval_every: int = 5,
     export_pgmlm1_path: str | Path | None = None,
     grammar_hash_str: str | None = None,
@@ -1089,6 +1094,39 @@ def run_finetune(
         else:
             uv2_inv = map_pangloss_to_uv2(raw_inv, lang=lang)
     target_labse_vecs = bundle.get("target_labse_vecs")
+    eff_root_glosses = root_glosses if root_glosses is not None else bundle.get("root_glosses")
+    eff_gloss_lookup = gloss_lookup if gloss_lookup is not None else bundle.get("gloss_lookup")
+    gloss_seed_stats: dict[str, int] | None = None
+    if (
+        arm in ("sem_init_only", "pretrained")
+        and eff_root_glosses is not None
+        and eff_gloss_lookup is not None
+    ):
+        orig_is_tensor = isinstance(target_labse_vecs, torch.Tensor)
+        base_np = (
+            target_labse_vecs.detach().cpu().to(torch.float32).numpy()
+            if orig_is_tensor
+            else (
+                np.asarray(target_labse_vecs, dtype=np.float32)
+                if target_labse_vecs is not None
+                else None
+            )
+        )
+        seeded_np, gloss_seed_stats = seed_root_embeddings_from_glosses(
+            vocab,
+            eff_root_glosses,
+            eff_gloss_lookup,
+            base_vecs=base_np,
+            overwrite_existing=overwrite_gloss_seeds,
+        )
+        if seeded_np is not None:
+            target_labse_vecs = (
+                torch.from_numpy(seeded_np).to(
+                    device=target_labse_vecs.device, dtype=target_labse_vecs.dtype
+                )
+                if orig_is_tensor
+                else torch.from_numpy(seeded_np)
+            )
     unseen_root_ids: set[int] = {
         int(x) for x in (bundle.get("unseen_root_ids") or ())
     }
@@ -1313,6 +1351,7 @@ def run_finetune(
         ),
         "min_ufeat_count": min_ufeat_count if eff_ufeat_counts is not None else None,
         "n_active_ufeat": active_count,
+        "gloss_seed_stats": gloss_seed_stats,
         "calibrated_unseen_bias": (
             round(calibrated_unseen_bias, 6) if calibrated_unseen_bias is not None else None
         ),

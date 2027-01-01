@@ -17,6 +17,7 @@ EXTRACTED_PATHS = (
     REPO_ROOT / "tests" / "test_models_and_pgmlm1.py",
     REPO_ROOT / "tests" / "test_train_fixes.py",
     REPO_ROOT / "tests" / "test_gloss_resolver_and_codec.py",
+    REPO_ROOT / "tests" / "test_mlv1_and_export_cli.py",
 )
 
 FORBIDDEN_SUBSTRINGS = (

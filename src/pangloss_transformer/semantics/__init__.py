@@ -10,6 +10,9 @@ from pangloss_transformer.semantics.gloss_resolver import (
     resolve_sense_gloss,
     split_gloss_senses,
 )
+from pangloss_transformer.semantics.gloss_seeding import (
+    seed_root_embeddings_from_glosses,
+)
 from pangloss_transformer.semantics.qualifier_codec import (
     DEFAULT_EPS,
     DEFAULT_LAMBDA_DECAY,
@@ -41,5 +44,6 @@ __all__ = [
     "parse_qualified_gloss",
     "resolve_gloss",
     "resolve_sense_gloss",
+    "seed_root_embeddings_from_glosses",
     "split_gloss_senses",
 ]

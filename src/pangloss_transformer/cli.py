@@ -135,6 +135,201 @@ def _cmd_fast_shard(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_export_paths(
+    raw_out: str | None,
+    raw_out_dir: str | None,
+    mlv1_out_arg: str | None,
+    *,
+    lang: str | None,
+    variant: str,
+    dtype: str,
+) -> tuple[Path, Path, Path | None]:
+    if raw_out_dir:
+        if not lang or not lang.strip():
+            raise ValueError("--lang is required when using --out-dir")
+        clean_lang = lang.strip()
+        if any(sep in clean_lang for sep in ("/", "\\")) or clean_lang in (".", ".."):
+            raise ValueError(f"--lang must be a simple identifier, got {lang!r}")
+        out_dir = Path(raw_out_dir)
+        mlm_out = out_dir / f"{clean_lang}_{variant}.{dtype}.pgmlm1"
+        mlv1_out = (
+            Path(mlv1_out_arg)
+            if mlv1_out_arg
+            else out_dir / f"{clean_lang}_{variant}.mlv1.json"
+        )
+        manifest_out = out_dir / "manifest.json"
+        return mlm_out, mlv1_out, manifest_out
+
+    assert raw_out is not None
+    out = Path(raw_out)
+    if out.suffix == ".pgmlm1":
+        mlm_out = out
+        mlv1_default = out.with_suffix(".mlv1.json")
+    else:
+        mlm_out = out.with_name(f"{out.name}.pgmlm1")
+        mlv1_default = out.with_name(f"{out.name}.mlv1.json")
+    mlv1_out = Path(mlv1_out_arg) if mlv1_out_arg else mlv1_default
+    return mlm_out, mlv1_out, None
+
+
+def _cmd_export(args: argparse.Namespace) -> int:
+    # Lazy imports keep cli.py torch-free for --help and restamp operations.
+    import json
+
+    from .export.mlv1 import export_mlv1_json, validate_mlv1_json
+    from .export.pgmlm1 import (
+        ZERO_HASH,
+        build_pgmlm1_config,
+        decode_hex_32,
+        extract_pgmlm1_tensors,
+        read_pgpack_grammar_hash,
+        resolve_vocab_hash,
+        restamp_pgmlm1_grammar_hash,
+        serialize_pgmlm1,
+        validate_pgmlm1,
+    )
+
+    try:
+        if args.pgpack:
+            grammar_hash = read_pgpack_grammar_hash(args.pgpack)
+        elif args.grammar_hash:
+            decoded = decode_hex_32(args.grammar_hash)
+            if decoded is None:
+                raise ValueError(
+                    "--grammar-hash must be a valid 64-hex SHA-256 string "
+                    f"(optional 'sha256:' prefix), got {args.grammar_hash!r}"
+                )
+            grammar_hash = decoded
+        else:
+            raise ValueError("specify either --pgpack <file.pgpack> or --grammar-hash <64-hex>")
+
+        if args.restamp:
+            if args.mlv1_out or args.vocab:
+                raise ValueError("--mlv1-out and --vocab cannot be used with --restamp")
+            if args.out_dir:
+                raise ValueError("--out-dir cannot be used with --restamp; pass --out instead")
+            dst_path = Path(args.out)
+            restamp_pgmlm1_grammar_hash(args.restamp, dst_path, grammar_hash)
+            print(
+                f"OK [export/restamp]: {args.restamp} -> {dst_path} "
+                f"(grammar_hash={grammar_hash.hex()})"
+            )
+            return 0
+
+        vocab_hash = resolve_vocab_hash(args.vocab_hash) if args.vocab_hash else ZERO_HASH
+        mlm_out, mlv1_out, manifest_out = _resolve_export_paths(
+            args.out,
+            args.out_dir,
+            args.mlv1_out,
+            lang=args.lang,
+            variant=args.variant,
+            dtype=args.dtype,
+        )
+
+        import torch
+
+        ckpt = torch.load(str(args.ckpt), map_location="cpu", weights_only=False)
+        cfg = ckpt["cfg"]
+        if hasattr(cfg, "__dict__") and not isinstance(cfg, dict):
+            cfg = vars(cfg)
+        sd = ckpt["state_dict"]
+        if args.use_ema and ckpt.get("ema_shadow"):
+            merged = dict(sd)
+            for k, v in ckpt["ema_shadow"].items():
+                if k in merged:
+                    merged[k] = v
+            sd = merged
+
+        vocab_obj = None
+        if args.vocab:
+            vocab_obj = json.loads(Path(args.vocab).read_text(encoding="utf-8"))
+        elif ckpt.get("vocab") is not None:
+            vocab_obj = ckpt["vocab"]
+        elif args.mlv1_out:
+            raise ValueError("--mlv1-out requested, but checkpoint has no vocab and --vocab unset")
+
+        tensors = extract_pgmlm1_tensors(sd, cfg)
+        config = build_pgmlm1_config(cfg, tensors, ckpt.get("vocab"))
+
+        mlv1_payload: dict | None = None
+        if vocab_obj is not None:
+            mlv1_payload = export_mlv1_json(vocab_obj, out_path=None, config=config)
+            validate_mlv1_json(mlv1_payload, config=config)
+
+        blob = serialize_pgmlm1(
+            config,
+            tensors,
+            dtype=args.dtype,
+            grammar_hash=grammar_hash,
+            vocab_hash=vocab_hash,
+        )
+        validate_pgmlm1(
+            blob,
+            expected_grammar_hash=grammar_hash,
+            expected_vocab_hash=vocab_hash,
+        )
+
+        mlm_out.parent.mkdir(parents=True, exist_ok=True)
+        mlm_out.write_bytes(blob)
+
+        written_mlv1: str | None = None
+        mlv_bytes = 0
+        if mlv1_payload is not None:
+            mlv1_text = json.dumps(mlv1_payload, indent=2, ensure_ascii=False) + "\n"
+            mlv1_raw = mlv1_text.encode("utf-8")
+            mlv1_out.parent.mkdir(parents=True, exist_ok=True)
+            mlv1_out.write_bytes(mlv1_raw)
+            written_mlv1 = str(mlv1_out)
+            mlv_bytes = len(mlv1_raw)
+
+        manifest_written: str | None = None
+        if manifest_out is not None:
+            manifest_data = {
+                "lang": args.lang.strip(),
+                "variant": args.variant,
+                "semanticHash": grammar_hash.hex(),
+                "vocabHash": vocab_hash.hex(),
+                "mlmFile": mlm_out.name,
+                "mlvFile": mlv1_out.name if written_mlv1 is not None else None,
+                "mlmBytes": len(blob),
+                "mlvBytes": mlv_bytes,
+                "modelVersion": __version__,
+            }
+            manifest_out.parent.mkdir(parents=True, exist_ok=True)
+            manifest_out.write_text(
+                json.dumps(manifest_data, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            manifest_written = str(manifest_out)
+
+        summary = {
+            "bytes": len(blob),
+            "dtype": args.dtype,
+            "n_tensors": len(tensors),
+            "d_model": config.d_model,
+            "n_layers": config.n_layers,
+            "n_roots": config.n_roots,
+            "n_pos": config.n_pos,
+            "grammar_hash": grammar_hash.hex(),
+            "vocab_hash": vocab_hash.hex(),
+            "out": str(mlm_out),
+            "mlv1_out": written_mlv1,
+        }
+        if manifest_written is not None:
+            summary["manifest_out"] = manifest_written
+        print(json.dumps(summary, indent=2))
+        return 0
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ImportError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: export failed: {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_corpus_validate(args: argparse.Namespace) -> int:
     exclude_path = Path(args.exclude) if args.exclude else None
     if exclude_path is not None and not args.config:
@@ -418,6 +613,74 @@ def build_parser() -> argparse.ArgumentParser:
         help="Validate language exclusions and inputs without running annotation or writing files.",
     )
 
+    export_parser = subparsers.add_parser(
+        "export",
+        help="Export a checkpoint to PGMLM1 v1 + MLV1 v1 or restamp an existing PGMLM1 header.",
+    )
+    src_group = export_parser.add_mutually_exclusive_group(required=True)
+    src_group.add_argument(
+        "--ckpt",
+        help="Path to PyTorch .pt checkpoint to export.",
+    )
+    src_group.add_argument(
+        "--restamp",
+        help="Path to an existing .pgmlm1 file whose grammar_hash header should be restamped.",
+    )
+    out_group = export_parser.add_mutually_exclusive_group(required=True)
+    out_group.add_argument(
+        "--out",
+        help="Destination path (or prefix when exporting --ckpt without a .pgmlm1 suffix).",
+    )
+    out_group.add_argument(
+        "--out-dir",
+        help=(
+            "Release bundle directory; writes <lang>_<variant>.<dtype>.pgmlm1, "
+            "<lang>_<variant>.mlv1.json, and manifest.json (requires --lang)."
+        ),
+    )
+    export_parser.add_argument(
+        "--lang",
+        help="Language code used for release filenames when --out-dir is set.",
+    )
+    export_parser.add_argument(
+        "--variant",
+        choices=("base", "large"),
+        default="base",
+        help="Model variant label used with --out-dir (default: base).",
+    )
+    export_parser.add_argument(
+        "--dtype",
+        choices=("i8", "f32"),
+        default="i8",
+        help="Weight quantization format for --ckpt export (default: i8).",
+    )
+    hash_group = export_parser.add_mutually_exclusive_group(required=True)
+    hash_group.add_argument(
+        "--pgpack",
+        help="Path to a .pgpack v2 file; reads META.semanticHash directly.",
+    )
+    hash_group.add_argument(
+        "--grammar-hash",
+        help="Strict 64-hex SHA-256 grammar semanticHash (optional 'sha256:' prefix).",
+    )
+    export_parser.add_argument(
+        "--vocab-hash",
+        help="Optional 64-hex SHA-256 inventory digest for --ckpt export.",
+    )
+    export_parser.add_argument(
+        "--vocab",
+        help="Optional vocab JSON path for MLV1 export when --ckpt has no embedded vocab.",
+    )
+    export_parser.add_argument(
+        "--mlv1-out",
+        help="Optional destination path for .mlv1.json (defaults to <stem>.mlv1.json).",
+    )
+    export_parser.add_argument(
+        "--use-ema",
+        action="store_true",
+        help="Export ema_shadow weights when present in --ckpt.",
+    )
+
     return parser
 
 
@@ -434,6 +697,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "fast-shard":
         return _cmd_fast_shard(args)
+    if args.command == "export":
+        return _cmd_export(args)
     parser.print_help()
     return 0
 

@@ -68,6 +68,7 @@ No corpora, lexicons, or model checkpoints are checked into git. See
 - [Plans and roadmap (`docs/plans/`)](docs/plans/universal-pretraining-roadmap.md)
 - [Leipzig bridge and MorphyNet plan](docs/plans/leipzig-bridge-and-morphynet.md)
 - [Binary wire formats (`docs/FORMATS.md`)](docs/FORMATS.md)
+- [Release pack recipe (`docs/release-pack-recipe.md`)](docs/release-pack-recipe.md)
 - [Provenance and licensing (`docs/PROVENANCE.md`)](docs/PROVENANCE.md)
 - [Domain glossary (`docs/GLOSSARY.md`)](docs/GLOSSARY.md)
 - [Contributor and agent rules (`AGENTS.md`)](AGENTS.md)
