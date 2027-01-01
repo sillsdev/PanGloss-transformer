@@ -49,6 +49,7 @@ from pangloss_transformer.fast_parse._constants import (
     DEFAULT_HASH_SEEDS,
     DEFAULT_TABLE_ROWS,
 )
+from pangloss_transformer.fast_parse.mit_deriv import peel_derivation
 from pangloss_transformer.fast_parse.rust_frontend import (
     decode_token_strings,
     export_feature_overrides,
@@ -74,10 +75,12 @@ from pangloss_transformer.models.vocab import (
 from pangloss_transformer.schema.pangloss_u_v2 import (
     SCHEMA_DIGEST,
     SCHEMA_VERSION,
+    UFEAT_V2,
     UFEAT_V2_DIM,
     UORD_VOCAB_SIZE,
     UPOS_17_SET,
     UPOS_TO_ID,
+    UPOS_VOCAB,
     UPOS_VOCAB_SIZE,
     USLOT_VOCAB_SIZE,
     has_guid,
@@ -1277,6 +1280,116 @@ def _pack_shard_tensors(
     return tensors, dict(sorted(lang_sent_counts.items())), dict(sorted(lang_tok_counts.items()))
 
 
+def _apply_mit_deriv(
+    lang: str,
+    data: AnnotatedLangData,
+) -> tuple[AnnotatedLangData, int, int]:
+    """Augment ``AnnotatedLangData`` with in-repo MIT derivational ``MorphElem`` entries.
+
+    Preserves ``data.lemmas`` unchanged so ``root_vocab.json`` and ``root_ids``
+    stay identical across controlled ``enable_mit_deriv`` ablations.
+    """
+    n_tok = data.n_tokens
+    if n_tok == 0:
+        return data, 0, 0
+    if (
+        data.aff_offsets is None
+        or data.aff_slot_ids is None
+        or data.aff_ord_ids is None
+        or data.aff_feat_offsets is None
+    ):
+        raise ValueError(
+            f"AnnotatedLangData for {lang!r} is missing v2 affix slot fields; "
+            "cannot apply mit_deriv without preserving pg-uv2-shard-v2 CSR invariants"
+        )
+
+    cache: dict[
+        tuple[int, str, tuple[int, ...]],
+        tuple[int, tuple[tuple[int, int, tuple[int, ...]], ...]],
+    ] = {}
+    root_upos_out = (
+        data.root_upos_ids.copy()
+        if data.root_upos_ids is not None
+        else data.upos_ids.copy()
+    )
+    new_ufeat: list[int] = []
+    new_ufeat_offsets: list[int] = [0]
+    new_aff_slot: list[int] = []
+    new_aff_ord: list[int] = []
+    new_aff_feat_offsets: list[int] = [0]
+    new_aff_offsets: list[int] = [0]
+    peeled_tokens = 0
+    peeled_elems = 0
+
+    for t in range(n_tok):
+        a0 = int(data.aff_offsets[t])
+        a1 = int(data.aff_offsets[t + 1])
+        existing_fids: list[int] = []
+        for a in range(a0, a1):
+            sid = int(data.aff_slot_ids[a])
+            oid = int(data.aff_ord_ids[a])
+            f0 = int(data.aff_feat_offsets[a])
+            f1 = int(data.aff_feat_offsets[a + 1])
+            fslice = data.ufeat_ids[f0:f1].tolist()
+            new_aff_slot.append(sid)
+            new_aff_ord.append(oid)
+            new_ufeat.extend(fslice)
+            new_aff_feat_offsets.append(len(new_ufeat))
+            existing_fids.extend(fslice)
+
+        lemma = data.lemmas[t]
+        u_id = int(data.upos_ids[t])
+        if lemma:
+            f_key = tuple(sorted(set(existing_fids)))
+            c_key = (u_id, lemma.lower(), f_key)
+            cached = cache.get(c_key)
+            if cached is None:
+                upos_str = UPOS_VOCAB[u_id] if 0 <= u_id < len(UPOS_VOCAB) else "UNK"
+                existing_names = tuple(UFEAT_V2[fid] for fid in f_key)
+                res = peel_derivation(
+                    lang,
+                    upos_str,
+                    lemma,
+                    existing_feats=existing_names,
+                )
+                extra_elems = tuple(
+                    (el.slot_id(), el.ord_bucket, el.feat_ids()) for el in res.morphs
+                )
+                r_id = UPOS_TO_ID.get(res.root_upos, u_id)
+                cached = (r_id, extra_elems)
+                cache[c_key] = cached
+            r_id, extra_elems = cached
+            if extra_elems:
+                peeled_tokens += 1
+                peeled_elems += len(extra_elems)
+                root_upos_out[t] = r_id
+                for sid, oid, fids in extra_elems:
+                    new_aff_slot.append(sid)
+                    new_aff_ord.append(oid)
+                    new_ufeat.extend(fids)
+                    new_aff_feat_offsets.append(len(new_ufeat))
+
+        new_aff_offsets.append(len(new_aff_slot))
+        new_ufeat_offsets.append(len(new_ufeat))
+
+    updated = AnnotatedLangData(
+        lang=data.lang,
+        lang_id=data.lang_id,
+        lemmas=data.lemmas,
+        upos_ids=data.upos_ids,
+        ufeat_ids=np.asarray(new_ufeat, dtype=np.uint8),
+        ufeat_offsets=np.asarray(new_ufeat_offsets, dtype=np.int64),
+        sent_offsets=data.sent_offsets,
+        skipped_guids=data.skipped_guids,
+        root_upos_ids=root_upos_out,
+        aff_offsets=np.asarray(new_aff_offsets, dtype=np.int64),
+        aff_slot_ids=np.asarray(new_aff_slot, dtype=np.uint8),
+        aff_ord_ids=np.asarray(new_aff_ord, dtype=np.uint8),
+        aff_feat_offsets=np.asarray(new_aff_feat_offsets, dtype=np.int64),
+    )
+    return updated, peeled_tokens, peeled_elems
+
+
 def build_uv2_shards(
     inputs: Mapping[str, str | Path],
     out_dir: str | Path,
@@ -1295,6 +1408,7 @@ def build_uv2_shards(
     licenses: Mapping[str, str] | None = None,
     allow_share_alike: bool | None = None,
     license_profile: str | None = None,
+    enable_mit_deriv: bool = False,
     spacy_models: Mapping[str, str] | None = None,
     rust_binary: str | Path | None = None,
     use_rust: bool = True,
@@ -1332,6 +1446,9 @@ def build_uv2_shards(
         license_profile: License profile (``"A"`` MIT-safe non-ShareAlike default,
             or ``"B"`` opt-in ShareAlike research). When omitted and
             ``allow_share_alike=True``, resolves to ``"B"``.
+        enable_mit_deriv: Apply the in-repo MIT derivational affix peeler
+            (``mit_deriv.py``) to emit derivational ``MorphElem`` entries and
+            inferred ``root_upos_ids`` while keeping ``root_vocab.json`` intact.
         spacy_models: Optional mapping overriding default ``_sm`` model names per language.
         rust_binary: Optional explicit path to ``pg-fast-shard``.
         use_rust: Prefer ``pg-fast-shard`` when available; fall back to pure Python otherwise.
@@ -1426,6 +1543,7 @@ def build_uv2_shards(
                 "total_sents": total_sents,
                 "allow_share_alike": eff_allow_share_alike,
                 "license_profile": eff_license_profile,
+                "enable_mit_deriv": bool(enable_mit_deriv),
                 "frontend": frontend_name,
             },
             "command": list(command) if command is not None else [],
@@ -1447,6 +1565,7 @@ def build_uv2_shards(
 
     data_by_lang: dict[str, AnnotatedLangData] = {}
     input_meta: dict[str, dict[str, Any]] = {}
+    mit_deriv_stats: dict[str, tuple[int, int]] = {}
 
     for lang in sorted_langs:
         in_file = norm_inputs[lang]
@@ -1522,6 +1641,10 @@ def build_uv2_shards(
                 model=gpu_model,
                 batch_size=batch_size,
             )
+
+        if enable_mit_deriv:
+            ann_data, peeled_toks, peeled_elems = _apply_mit_deriv(lang, ann_data)
+            mit_deriv_stats[lang] = (peeled_toks, peeled_elems)
 
         data_by_lang[lang] = ann_data
         lang_input_meta: dict[str, Any] = {
@@ -1653,12 +1776,30 @@ def build_uv2_shards(
                 "emitted_sents": emitted_sents_by_lang[lang],
                 "emitted_tokens": emitted_toks_by_lang[lang],
                 "skipped_guids": data_by_lang[lang].skipped_guids,
+                **(
+                    {
+                        "mit_deriv_tokens": mit_deriv_stats[lang][0],
+                        "mit_deriv_elems": mit_deriv_stats[lang][1],
+                    }
+                    if enable_mit_deriv
+                    else {}
+                ),
             }
             for lang in sorted_langs
         }
         total_skipped_guids = sum(
             data_by_lang[lang].skipped_guids for lang in sorted_langs
         ) + vocab_skipped_guids
+        totals_dict: dict[str, int] = {
+            "n_sents": total_emitted_sents,
+            "n_tokens": total_emitted_toks,
+            "n_ufeat": total_emitted_ufeat,
+            "n_aff": total_emitted_aff,
+            "skipped_guids": total_skipped_guids,
+        }
+        if enable_mit_deriv:
+            totals_dict["mit_deriv_tokens"] = sum(v[0] for v in mit_deriv_stats.values())
+            totals_dict["mit_deriv_elems"] = sum(v[1] for v in mit_deriv_stats.values())
 
         manifest = {
             "format": "pg-uv2-shard-manifest-v1",
@@ -1686,6 +1827,7 @@ def build_uv2_shards(
                 "total_sents": total_sents,
                 "allow_share_alike": eff_allow_share_alike,
                 "license_profile": eff_license_profile,
+                "enable_mit_deriv": bool(enable_mit_deriv),
                 "frontend": frontend_name,
             },
             "command": list(command) if command is not None else [],
@@ -1704,13 +1846,7 @@ def build_uv2_shards(
                 "total_tokens": total_emitted_toks,
             },
             "shards": shard_manifests,
-            "totals": {
-                "n_sents": total_emitted_sents,
-                "n_tokens": total_emitted_toks,
-                "n_ufeat": total_emitted_ufeat,
-                "n_aff": total_emitted_aff,
-                "skipped_guids": total_skipped_guids,
-            },
+            "totals": totals_dict,
         }
         stage_manifest_path = stage_dir / "manifest.json"
         stage_manifest_path.write_text(

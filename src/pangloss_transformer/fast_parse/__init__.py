@@ -5,6 +5,13 @@ from __future__ import annotations
 import importlib
 from typing import Any
 
+from pangloss_transformer.fast_parse.mit_deriv import (
+    SUPPORTED_MIT_DERIV_LANGS,
+    DerivPeelResult,
+    DerivRule,
+    get_deriv_rules,
+    peel_derivation,
+)
 from pangloss_transformer.fast_parse.pipeline import (
     DEFAULT_EXCLUDE_FILE,
     DEFAULT_SPACY_MODELS,
@@ -95,7 +102,10 @@ __all__ = [
     "ROOT_SPECIAL_TOKENS",
     "ROOT_UNK_ID",
     "ROOT_UNPARSED_ID",
+    "SUPPORTED_MIT_DERIV_LANGS",
     "AnnotatedLangData",
+    "DerivPeelResult",
+    "DerivRule",
     "FastSpacyExactGPU",
     "ShardBuildResult",
     "SpacySmWeights",
@@ -114,12 +124,14 @@ __all__ = [
     "extract_spacy_sm_weights",
     "extract_token_features",
     "find_pg_fast_shard",
+    "get_deriv_rules",
     "hash_features_to_indices",
     "hash_tokens_rust",
     "interleave_language_sentences",
     "murmur3_x64_128_u64",
     "murmurhash64a",
     "normalize_license_profile",
+    "peel_derivation",
     "read_safetensors",
     "read_safetensors_pure",
     "resolve_default_exclude_policy",

@@ -84,6 +84,8 @@ def _cmd_fast_shard(args: argparse.Namespace) -> int:
     )
     if args.total_sents is not None:
         sanitized_cmd.extend(["--total-sents", str(args.total_sents)])
+    if args.mit_deriv:
+        sanitized_cmd.append("--mit-deriv")
     if args.no_rust:
         sanitized_cmd.append("--no-rust")
     if args.dry_run:
@@ -106,6 +108,7 @@ def _cmd_fast_shard(args: argparse.Namespace) -> int:
             dry_run=bool(args.dry_run),
             exclude_path=Path(args.exclude) if args.exclude else None,
             license_profile=args.license_profile,
+            enable_mit_deriv=bool(args.mit_deriv),
             spacy_models=spacy_models,
             use_rust=not bool(args.no_rust),
             command=sanitized_cmd,
@@ -699,6 +702,14 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         metavar="LANG=MODEL",
         help="Optional override for spaCy _sm model name per language (repeatable).",
+    )
+    fast_shard_parser.add_argument(
+        "--mit-deriv",
+        action="store_true",
+        help=(
+            "Enable the in-repo MIT derivational affix peeler for Profile A "
+            "languages (emits derivational MorphElem entries and root_upos)."
+        ),
     )
     fast_shard_parser.add_argument(
         "--no-rust",
