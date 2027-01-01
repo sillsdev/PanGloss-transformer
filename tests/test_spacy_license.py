@@ -176,7 +176,12 @@ def test_pipeline_load_spacy_gpu_model_enforces_license_gate(
     with pytest.raises(ValueError, match="Profile A"):
         fp_pipeline._load_spacy_gpu_model("de_core_news_sm", "cpu")
     assert from_spacy_calls == []
+    assert gate_calls == [
+        ("ru_core_news_sm", "A"),
+        ("de_core_news_sm", "A"),
+    ]
 
+    pytest.importorskip("torch")
     loaded = fp_pipeline._load_spacy_gpu_model("de_core_news_sm", "cpu", license_profile="B")
     assert loaded == {"model": "de_core_news_sm"}
     assert from_spacy_calls == ["de_core_news_sm"]
