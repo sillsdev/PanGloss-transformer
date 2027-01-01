@@ -367,29 +367,88 @@ class MuonV2(torch.optim.Optimizer):
         inner = sd.pop("_inner_adamw", None)
         super().load_state_dict(sd)
         if self._inner_adamw is None:
+            # Migrate _inner_adamw state into self.state when loading cautious=False -> True.
+            if inner is not None:
+                non_muon_params = [
+                    p
+                    for group in self.param_groups
+                    if not group.get("use_muon")
+                    for p in group["params"]
+                ]
+                inner_state = inner.get("state", {})
+                inner_ids = [
+                    pid
+                    for pg in inner.get("param_groups", [])
+                    for pid in pg.get("params", [])
+                ]
+                if len(inner_ids) != len(non_muon_params):
+                    raise ValueError(
+                        f"cannot migrate _inner_adamw state: {len(inner_ids)} saved params "
+                        f"!= {len(non_muon_params)} non-Muon params"
+                    )
+                for pid, p in zip(inner_ids, non_muon_params, strict=True):
+                    ist = inner_state.get(pid)
+                    if ist and "exp_avg" in ist and "exp_avg_sq" in ist:
+                        step_val = ist.get("step", 0)
+                        step_int = (
+                            int(step_val.item())
+                            if isinstance(step_val, torch.Tensor)
+                            else int(step_val)
+                        )
+                        self.state[p] = {
+                            "step": step_int,
+                            "exp_avg": (
+                                ist["exp_avg"].detach().to(device=p.device, dtype=p.dtype).clone()
+                            ),
+                            "exp_avg_sq": (
+                                ist["exp_avg_sq"]
+                                .detach()
+                                .to(device=p.device, dtype=p.dtype)
+                                .clone()
+                            ),
+                        }
             return
         if inner is not None:
             self._inner_adamw.load_state_dict(inner)
             return
         # Migrate legacy per-param AdamW state into _inner_adamw when loading old checkpoints.
+        inner_idx_by_id: dict[int, int] = {}
+        next_idx = 0
+        for pg in self._inner_adamw.param_groups:
+            for p in pg["params"]:
+                inner_idx_by_id[id(p)] = next_idx
+                next_idx += 1
         legacy_state: dict[int, dict[str, torch.Tensor]] = {}
         for group in self.param_groups:
             if group.get("use_muon"):
                 continue
-            for p_idx, p in enumerate(group["params"]):
+            for p in group["params"]:
                 st = self.state.get(p)
                 if st and "exp_avg" in st and "exp_avg_sq" in st:
-                    step_val = st.get("step", 0)
+                    ea_raw = st.pop("exp_avg")
+                    easq_raw = st.pop("exp_avg_sq")
+                    step_val = st.pop("step", 0)
+                    if not st:
+                        self.state.pop(p, None)
+                    p_idx = inner_idx_by_id.get(id(p))
+                    if p_idx is None:
+                        continue
                     if isinstance(step_val, torch.Tensor):
-                        step_t = step_val.detach().to(dtype=torch.float32, device=p.device)
+                        step_t = step_val.detach().to(dtype=torch.float32, device=p.device).clone()
                     else:
                         step_t = torch.tensor(float(step_val), dtype=torch.float32, device=p.device)
                     legacy_state[p_idx] = {
                         "step": step_t,
-                        "exp_avg": st["exp_avg"].detach().to(device=p.device, dtype=p.dtype),
-                        "exp_avg_sq": st["exp_avg_sq"].detach().to(device=p.device, dtype=p.dtype),
+                        "exp_avg": ea_raw.detach().to(device=p.device, dtype=p.dtype).clone(),
+                        "exp_avg_sq": easq_raw.detach().to(device=p.device, dtype=p.dtype).clone(),
                     }
         if legacy_state:
-            inner_pg = dict(self._inner_adamw.param_groups[0])
-            inner_pg["params"] = list(range(len(self._inner_adamw.param_groups[0]["params"])))
-            self._inner_adamw.load_state_dict({"state": legacy_state, "param_groups": [inner_pg]})
+            new_groups: list[dict[str, Any]] = []
+            cursor = 0
+            for pg in self._inner_adamw.param_groups:
+                n_p = len(pg["params"])
+                pg_copy = dict(pg)
+                pg_copy["params"] = list(range(cursor, cursor + n_p))
+                new_groups.append(pg_copy)
+                cursor += n_p
+            self._inner_adamw.load_state_dict({"state": legacy_state, "param_groups": new_groups})

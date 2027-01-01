@@ -76,7 +76,9 @@ def _make_param_pair_set(
 
 
 @pytest.mark.parametrize("nesterov", [True, False])
-@pytest.mark.parametrize("cwd,cautious", [(False, False), (True, False), (True, True)])
+@pytest.mark.parametrize(
+    "cwd,cautious", [(False, False), (True, False), (False, True), (True, True)]
+)
 def test_muonv2_batched_matches_reference_all_options(
     nesterov: bool, cwd: bool, cautious: bool
 ) -> None:
@@ -246,3 +248,105 @@ def test_finetune_forward_cand_lps_uses_module_forward_for_compile() -> None:
     # Confirm maybe_compile stays a no-op when CUDA is unavailable (CPU test environments).
     if not torch.cuda.is_available():
         assert maybe_compile(net, enabled=True) is net
+
+
+def test_muonv2_load_cautious_false_into_true_preserves_adamw_state() -> None:
+    pm_src, pa_src = _make_param_pair_set(torch.float32, seed=41)
+    opt_src = MuonV2(pm_src, pa_src, lr=1e-2, adamw_lr=2e-3, cautious=False, batched=True)
+
+    gen = torch.Generator().manual_seed(17)
+    for _ in range(3):
+        for p in pm_src + pa_src:
+            p.grad = torch.randn(p.shape, generator=gen) * 0.05
+        opt_src.step()
+
+    assert opt_src._inner_adamw is not None
+    src_sd = copy.deepcopy(opt_src.state_dict())
+    assert "_inner_adamw" in src_sd
+
+    pm_dst = [nn.Parameter(p.detach().clone()) for p in pm_src]
+    pa_dst = [nn.Parameter(p.detach().clone()) for p in pa_src]
+    opt_dst = MuonV2(pm_dst, pa_dst, lr=1e-2, adamw_lr=2e-3, cautious=True, batched=True)
+    assert opt_dst._inner_adamw is None
+
+    opt_dst.load_state_dict(src_sd)
+    for p_s, p_d in zip(pa_src, pa_dst, strict=True):
+        ist = opt_src._inner_adamw.state[p_s]
+        dst_st = opt_dst.state[p_d]
+        assert dst_st["step"] == int(ist["step"].item())
+        assert torch.equal(dst_st["exp_avg"], ist["exp_avg"])
+        assert torch.equal(dst_st["exp_avg_sq"], ist["exp_avg_sq"])
+        # Verify no tensor aliasing with source optimizer state.
+        assert dst_st["exp_avg"].data_ptr() != ist["exp_avg"].data_ptr()
+        assert dst_st["exp_avg_sq"].data_ptr() != ist["exp_avg_sq"].data_ptr()
+
+    # Step works cleanly after load and increments migrated AdamW step count.
+    for p in pm_dst + pa_dst:
+        p.grad = torch.randn(p.shape, generator=gen) * 0.05
+    opt_dst.step()
+    for p_d in pa_dst:
+        assert opt_dst.state[p_d]["step"] == 4
+
+
+def test_muonv2_legacy_migration_no_collisions_stale_keys_or_aliasing() -> None:
+    gen = torch.Generator().manual_seed(31)
+    pm = [nn.Parameter(torch.randn(16, 16, generator=gen) * 0.1)]
+    pa_g1 = [nn.Parameter(torch.randn(8, generator=gen) * 0.1)]
+    pa_g2 = [nn.Parameter(torch.randn(6, 4, generator=gen) * 0.1)]
+
+    # Build a legacy optimizer with two distinct non-Muon groups (no _inner_adamw).
+    opt_leg = MuonV2(pm, pa_g1, lr=1e-2, adamw_lr=1e-3, cautious=True, batched=True)
+    opt_leg.add_param_group(
+        {
+            "params": pa_g2,
+            "use_muon": False,
+            "lr": 1e-3,
+            "weight_decay": 0.0,
+        }
+    )
+    for _ in range(2):
+        for p in pm + pa_g1 + pa_g2:
+            p.grad = torch.randn(p.shape, generator=gen) * 0.05
+        opt_leg.step()
+
+    legacy_sd = opt_leg.state_dict()
+    assert "_inner_adamw" not in legacy_sd
+    saved_eas = [opt_leg.state[p]["exp_avg"].clone() for p in pa_g1 + pa_g2]
+    saved_easqs = [opt_leg.state[p]["exp_avg_sq"].clone() for p in pa_g1 + pa_g2]
+
+    pm_d = [nn.Parameter(pm[0].detach().clone())]
+    pa_d1 = [nn.Parameter(pa_g1[0].detach().clone())]
+    pa_d2 = [nn.Parameter(pa_g2[0].detach().clone())]
+    opt_dst = MuonV2(pm_d, pa_d1, lr=1e-2, adamw_lr=1e-3, cautious=False, batched=True)
+    opt_dst.add_param_group(
+        {
+            "params": pa_d2,
+            "use_muon": False,
+            "lr": 1e-3,
+            "weight_decay": 0.0,
+        }
+    )
+    assert opt_dst._inner_adamw is not None
+    opt_dst._inner_adamw.add_param_group(
+        {"params": pa_d2, "lr": 1e-3, "betas": (0.9, 0.95), "eps": 1e-8, "weight_decay": 0.0}
+    )
+
+    opt_dst.load_state_dict(legacy_sd)
+    for p_d, ea_ref, easq_ref in zip(pa_d1 + pa_d2, saved_eas, saved_easqs, strict=True):
+        # Stale keys are removed from outer self.state.
+        st_outer = opt_dst.state.get(p_d, {})
+        assert "exp_avg" not in st_outer
+        assert "exp_avg_sq" not in st_outer
+        assert "step" not in st_outer
+        # Both non-Muon groups migrated accurately with no collisions.
+        st_inner = opt_dst._inner_adamw.state[p_d]
+        assert int(st_inner["step"].item()) == 2
+        assert torch.equal(st_inner["exp_avg"], ea_ref)
+        assert torch.equal(st_inner["exp_avg_sq"], easq_ref)
+
+    # Mutating source legacy state_dict tensors does not affect migrated inner state (no aliasing).
+    for st_entry in legacy_sd["state"].values():
+        if "exp_avg" in st_entry:
+            st_entry["exp_avg"].fill_(999.0)
+    for p_d, ea_ref in zip(pa_d1 + pa_d2, saved_eas, strict=True):
+        assert torch.equal(opt_dst._inner_adamw.state[p_d]["exp_avg"], ea_ref)
