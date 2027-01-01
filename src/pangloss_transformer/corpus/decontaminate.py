@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -44,30 +45,80 @@ DEFAULT_TEXT_FIELDS: tuple[str, ...] = (
     "bad",
 )
 
-_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_WS_RE = re.compile(r"\s+")
+
+
+def _strip_format_and_control(text: str) -> str:
+    """Strip C0/C1 control and Unicode format (Cf) chars while preserving ZWSP breaks."""
+    out: list[str] = []
+    for ch in text:
+        if ch == "\u200b":
+            # Zero-width space separates words rather than joining them.
+            out.append(" ")
+            continue
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            # Soft hyphen (U+00AD), BOM (U+FEFF), bidi controls, etc.
+            continue
+        if cat == "Cc" and ch not in ("\t", "\n", "\r"):
+            # C0/C1 control characters (including U+0080..U+009F).
+            continue
+        out.append(ch)
+    return "".join(out)
+
+
+def _is_word_char(ch: str) -> bool:
+    """Return True for Unicode letters/digits and combining marks (Mn/Mc)."""
+    return ch.isalnum() or unicodedata.category(ch) in ("Mn", "Mc")
 
 
 def normalize_for_match(text: str) -> str:
     """Normalize text for exact deduplication and benchmark matching.
 
-    Applies Unicode NFC normalization, control-character removal, whitespace
-    collapsing (via ``normalize_text``), and Unicode case folding.
+    Applies Unicode NFC normalization, C0/C1 control and format-character
+    stripping (preserving ``U+200B`` as a word boundary), Unicode case folding,
+    Turkish dotted-i cleanup (``i\\u0307 -> i`` + NFC), and whitespace collapsing.
     """
-    return normalize_text(text).casefold()
-
-
-def hash_normalized_sentence(text: str) -> str:
-    """Return the hex SHA-256 digest of the match-normalized sentence."""
-    norm = normalize_for_match(text)
-    return hashlib.sha256(norm.encode("utf-8")).hexdigest()
+    cleaned = _strip_format_and_control(normalize_text(text))
+    folded = cleaned.casefold().replace("i\u0307", "i")
+    recomposed = unicodedata.normalize("NFC", folded)
+    return _WS_RE.sub(" ", recomposed).strip()
 
 
 def tokenize_words(text: str) -> list[str]:
-    """Extract lowercase Unicode word tokens (stripping punctuation and underscores)."""
+    """Extract lowercase Unicode word tokens keeping combining marks (Mn/Mc)."""
     norm = normalize_for_match(text)
     if not norm:
         return []
-    return _WORD_RE.findall(norm)
+    tokens: list[str] = []
+    buf: list[str] = []
+    for ch in norm:
+        if _is_word_char(ch):
+            buf.append(ch)
+        elif buf:
+            tok = "".join(buf)
+            if any(c.isalnum() for c in tok):
+                tokens.append(tok)
+            buf = []
+    if buf:
+        tok = "".join(buf)
+        if any(c.isalnum() for c in tok):
+            tokens.append(tok)
+    return tokens
+
+
+def _exact_match_key(text: str) -> tuple[str, list[str]]:
+    """Return ``(canonical_exact_key, tokens)`` ignoring punctuation and format chars."""
+    words = tokenize_words(text)
+    if words:
+        return " ".join(words), words
+    return normalize_for_match(text), words
+
+
+def hash_normalized_sentence(text: str) -> str:
+    """Return the hex SHA-256 digest of the canonical exact-match sentence key."""
+    key, _ = _exact_match_key(text)
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
 def _hash_ngram(tokens: Sequence[str]) -> str:
@@ -143,12 +194,11 @@ class Decontaminator:
 
     def add_text(self, text: str, *, source: str = "unknown") -> bool:
         """Index a single benchmark text. Returns ``False`` if empty after normalization."""
-        norm = normalize_for_match(text)
-        if not norm:
+        key, words = _exact_match_key(text)
+        if not key:
             return False
-        self.exact_hashes.add(hashlib.sha256(norm.encode("utf-8")).hexdigest())
-        if self.ngram_sizes:
-            words = _WORD_RE.findall(norm)
+        self.exact_hashes.add(hashlib.sha256(key.encode("utf-8")).hexdigest())
+        if self.ngram_sizes and words:
             n_words = len(words)
             for k in self.ngram_sizes:
                 if n_words < k:
@@ -227,14 +277,13 @@ class Decontaminator:
 
     def check(self, text: str) -> str | None:
         """Return ``'exact'``, ``'ngram'``, or ``None`` for candidate ``text``."""
-        norm = normalize_for_match(text)
-        if not norm:
+        key, words = _exact_match_key(text)
+        if not key:
             return None
-        sent_hash = hashlib.sha256(norm.encode("utf-8")).hexdigest()
+        sent_hash = hashlib.sha256(key.encode("utf-8")).hexdigest()
         if sent_hash in self.exact_hashes:
             return "exact"
-        if self.ngram_sizes:
-            words = _WORD_RE.findall(norm)
+        if self.ngram_sizes and words:
             n_words = len(words)
             for k in self.ngram_sizes:
                 bucket = self.ngram_hashes[k]
@@ -309,12 +358,6 @@ def filter_and_decontaminate(
             stats["dropped_quality"] += 1
             continue
 
-        norm_hash = hashlib.sha256(norm.casefold().encode("utf-8")).hexdigest()
-        if norm_hash in seen:
-            stats["dropped_dedup"] += 1
-            continue
-        seen.add(norm_hash)
-
         if decontaminator is not None:
             reason = decontaminator.check(norm)
             if reason == "exact":
@@ -323,6 +366,12 @@ def filter_and_decontaminate(
             if reason == "ngram":
                 stats["dropped_ngram_decontam"] += 1
                 continue
+
+        norm_hash = hash_normalized_sentence(norm)
+        if norm_hash in seen:
+            stats["dropped_dedup"] += 1
+            continue
+        seen.add(norm_hash)
 
         kept.append(norm)
         stats["kept"] += 1

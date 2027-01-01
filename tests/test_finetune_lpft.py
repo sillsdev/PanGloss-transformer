@@ -293,6 +293,39 @@ def test_morph_anchor_weight_anchors_only_feature_seeded_morphs(tmp_path: Path) 
         ft_mod.build_finetune_param_groups = orig_build_groups
 
 
+def test_morph_anchor_disabled_for_scratch_and_sem_init(tmp_path: Path) -> None:
+    bundle, _vocab = _build_bundle()
+    res_scratch = run_finetune(
+        lang="swh",
+        data_bundle=bundle,
+        arm="scratch",
+        seed=11,
+        epochs=2,
+        batch_size=2,
+        lr=5e-3,
+        morph_anchor_weight=50.0,
+        device_str="cpu",
+    )
+    assert res_scratch["n_morphs_anchored"] == 0
+
+    ckpt = _save_tiny_universal_ckpt(tmp_path / "base.pt")
+    bundle_no_inv = dict(bundle)
+    bundle_no_inv.pop("uv2_inventory", None)
+    res_sem = run_finetune(
+        lang="swh",
+        data_bundle=bundle_no_inv,
+        arm="sem_init_only",
+        pretrained_ckpt=ckpt,
+        seed=11,
+        epochs=2,
+        batch_size=2,
+        lr=5e-3,
+        morph_anchor_weight=50.0,
+        device_str="cpu",
+    )
+    assert res_sem["n_morphs_anchored"] == 0
+
+
 def test_finetune_validation_errors(tmp_path: Path) -> None:
     bundle, _vocab = _build_bundle()
     with pytest.raises(ValueError, match="lp_ft_warmup_epochs"):

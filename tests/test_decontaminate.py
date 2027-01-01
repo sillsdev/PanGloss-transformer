@@ -167,6 +167,7 @@ def test_filter_and_decontaminate_stats_and_cross_source_dedup() -> None:
             "A perfectly valid training sentence for universal pretraining.",  # kept
             "a perfectly valid training sentence for universal pretraining.",  # dropped_dedup
             "Exact benchmark sentence that must always be excluded from pretraining.",  # exact
+            "exact benchmark sentence that must always be excluded from pretraining!",  # exact dup
             "prefix one two three four five six seven eight suffix",  # ngram
         ],
         "source_b": [
@@ -184,10 +185,10 @@ def test_filter_and_decontaminate_stats_and_cross_source_dedup() -> None:
         "Another clean sentence from the second corpus source."
     ]
     assert stats == {
-        "total_in": 8,
+        "total_in": 9,
         "dropped_quality": 2,
         "dropped_dedup": 2,
-        "dropped_exact_decontam": 1,
+        "dropped_exact_decontam": 2,
         "dropped_ngram_decontam": 1,
         "kept": 2,
     }
@@ -214,3 +215,38 @@ def test_filter_and_decontaminate_stats_and_cross_source_dedup() -> None:
         "dropped_ngram_decontam": 0,
         "kept": 1,
     }
+
+
+def test_unicode_format_c1_turkish_and_exact_short_matching() -> None:
+    # P1: Turkish dotted capital I (İstanbul) folds cleanly to istanbul;
+    # combining marks (Mn) stay attached inside tokens.
+    assert normalize_for_match("Bugün İstanbul çok güzel.") == "bugün istanbul çok güzel."
+    assert tokenize_words("Bugün İstanbul'un havası") == ["bugün", "istanbul", "un", "havası"]
+    assert tokenize_words("a\u0301b") == ["áb"]
+    assert tokenize_words("inter\u00adnational") == ["international"]
+    assert tokenize_words("ctrl\x80\x90word") == ["ctrlword"]
+    assert tokenize_words("line1\x85line2") == ["line1", "line2"]
+
+    dec_tr = Decontaminator.from_benchmarks(
+        {"turblimp": ["Bugün İstanbul hava çok güzel görünüyor."]}
+    )
+    assert dec_tr.check("bugün istanbul hava çok güzel görünüyor") == "exact"
+    assert dec_tr.check("bugün\u00ad istanbul\x90 hava çok güzel görünüyor!") == "exact"
+
+    # P1: Soft hyphen inside a word matches benchmark n-grams and exact text.
+    dec_sh = Decontaminator.from_benchmarks(
+        {"flores200-dev": ["International cooperation requires steady long term commitment daily."]}
+    )
+    assert (
+        dec_sh.check("Inter\u00adnational cooperation requires steady long term commitment daily.")
+        == "exact"
+    )
+
+    # P2: Exact matching on short (< k) sentences ignores punctuation, BOM, and ZWSP.
+    dec_short = Decontaminator.from_benchmarks(
+        {"pangloss-heldout": ["The cat sat on the mat."]}
+    )
+    assert dec_short.check("\ufeffThe cat sat on the mat.") == "exact"
+    assert dec_short.check("The cat\u200bsat on the mat.") == "exact"
+    assert dec_short.check("The cat sat on the mat!") == "exact"
+    assert dec_short.check("The dog sat on the mat.") is None

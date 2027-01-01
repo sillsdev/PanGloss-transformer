@@ -317,6 +317,7 @@ def _save_pretrain_checkpoint(
     path: Path,
     *,
     phase: str,
+    schedule: str = "wsd",
     model: UniversalMorphEnhancer,
     optimizer: torch.optim.Optimizer,
     scheduler: WSDScheduler,
@@ -345,6 +346,7 @@ def _save_pretrain_checkpoint(
         "schema_version": SCHEMA_VERSION,
         "schema_digest": SCHEMA_DIGEST,
         "phase": phase,
+        "schedule": str(schedule),
         "cfg": asdict(raw_model.cfg),
         "model_state": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
         "optimizer_state": optimizer.state_dict(),
@@ -667,16 +669,20 @@ class ShardBatchDataset:
         non_block = device.type == "cuda"
         if ctx_rids:
             rid_arr = np.asarray(ctx_rids, dtype=np.int64)
-            c_root = self.rd_root_id[rid_arr].astype(np.int64, copy=True)
-            c_upos = self.rd_upos_id[rid_arr].astype(np.int64, copy=True)
-            c_root_upos = self.rd_root_upos_id[rid_arr].astype(np.int64, copy=True)
-            c_aff_feat = self.rd_aff_feat_ids[rid_arr].astype(np.int64, copy=True)
-            c_aff_slot = self.rd_aff_slot[rid_arr].astype(np.int64, copy=True)
-            c_aff_ord = self.rd_aff_ord[rid_arr].astype(np.int64, copy=True)
-            c_aff_mask = self.rd_aff_mask[rid_arr].copy()
             if context_noise_prob > 0.0:
+                c_root = self.rd_root_id[rid_arr].astype(np.int64, copy=True)
+                c_upos = self.rd_upos_id[rid_arr].astype(np.int64, copy=True)
+                c_root_upos = self.rd_root_upos_id[rid_arr].astype(np.int64, copy=True)
+                c_aff_feat = self.rd_aff_feat_ids[rid_arr].astype(np.int64, copy=True)
+                c_aff_slot = self.rd_aff_slot[rid_arr].astype(np.int64, copy=True)
+                c_aff_ord = self.rd_aff_ord[rid_arr].astype(np.int64, copy=True)
+                c_aff_mask = self.rd_aff_mask[rid_arr].copy()
                 unk_upos = int(UPOS_TO_ID["UNK"])
+                n_special = len(SPECIAL_TOKS)
                 for idx in range(rid_arr.shape[0]):
+                    if int(c_root[idx]) < n_special:
+                        # Never corrupt PAD/UNK/MASK/UNPARSED/BOS/EOS context tokens.
+                        continue
                     if py_rng.random() < context_noise_prob:
                         if py_rng.random() < 0.5:
                             # Replace unmasked context reading with UNK.
@@ -688,15 +694,43 @@ class ShardBatchDataset:
                         c_aff_slot[idx].fill(0)
                         c_aff_ord[idx].fill(0)
                         c_aff_mask[idx].fill(False)
-            readings = {
-                "root_id": torch.from_numpy(c_root).to(device, non_blocking=non_block),
-                "upos_id": torch.from_numpy(c_upos).to(device, non_blocking=non_block),
-                "root_upos_id": torch.from_numpy(c_root_upos).to(device, non_blocking=non_block),
-                "aff_feat_ids": torch.from_numpy(c_aff_feat).to(device, non_blocking=non_block),
-                "aff_slot": torch.from_numpy(c_aff_slot).to(device, non_blocking=non_block),
-                "aff_ord": torch.from_numpy(c_aff_ord).to(device, non_blocking=non_block),
-                "aff_mask": torch.from_numpy(c_aff_mask).to(device, non_blocking=non_block),
-            }
+                readings = {
+                    "root_id": torch.from_numpy(c_root).to(device, non_blocking=non_block),
+                    "upos_id": torch.from_numpy(c_upos).to(device, non_blocking=non_block),
+                    "root_upos_id": torch.from_numpy(c_root_upos).to(
+                        device, non_blocking=non_block
+                    ),
+                    "aff_feat_ids": torch.from_numpy(c_aff_feat).to(
+                        device, non_blocking=non_block
+                    ),
+                    "aff_slot": torch.from_numpy(c_aff_slot).to(device, non_blocking=non_block),
+                    "aff_ord": torch.from_numpy(c_aff_ord).to(device, non_blocking=non_block),
+                    "aff_mask": torch.from_numpy(c_aff_mask).to(device, non_blocking=non_block),
+                }
+            else:
+                readings = {
+                    "root_id": torch.from_numpy(self.rd_root_id[rid_arr].astype(np.int64)).to(
+                        device, non_blocking=non_block
+                    ),
+                    "upos_id": torch.from_numpy(self.rd_upos_id[rid_arr].astype(np.int64)).to(
+                        device, non_blocking=non_block
+                    ),
+                    "root_upos_id": torch.from_numpy(
+                        self.rd_root_upos_id[rid_arr].astype(np.int64)
+                    ).to(device, non_blocking=non_block),
+                    "aff_feat_ids": torch.from_numpy(
+                        self.rd_aff_feat_ids[rid_arr].astype(np.int64)
+                    ).to(device, non_blocking=non_block),
+                    "aff_slot": torch.from_numpy(self.rd_aff_slot[rid_arr].astype(np.int64)).to(
+                        device, non_blocking=non_block
+                    ),
+                    "aff_ord": torch.from_numpy(self.rd_aff_ord[rid_arr].astype(np.int64)).to(
+                        device, non_blocking=non_block
+                    ),
+                    "aff_mask": torch.from_numpy(self.rd_aff_mask[rid_arr]).to(
+                        device, non_blocking=non_block
+                    ),
+                }
             tok_pos = torch.tensor(tok_pos_list, dtype=torch.long).to(
                 device, non_blocking=non_block
             )
@@ -984,6 +1018,7 @@ def _run_wsd_training_loop(
                         _save_pretrain_checkpoint(
                             mp,
                             phase=phase,
+                            schedule=schedule,
                             model=model,
                             optimizer=optimizer,
                             scheduler=scheduler,
@@ -1014,6 +1049,7 @@ def _run_wsd_training_loop(
                         _save_pretrain_checkpoint(
                             mp,
                             phase=phase,
+                            schedule=schedule,
                             model=model,
                             optimizer=optimizer,
                             scheduler=scheduler,
@@ -1084,6 +1120,7 @@ def _run_wsd_training_loop(
         _save_pretrain_checkpoint(
             out_ckpt,
             phase=phase,
+            schedule=schedule,
             model=model,
             optimizer=optimizer,
             scheduler=scheduler,
@@ -1388,6 +1425,18 @@ def run_cooldown(
     is_cuda = device.type == "cuda"
 
     model, ckpt = load_universal_checkpoint(src_p, device=device)
+    ckpt_schedule = ckpt.get("schedule") or (ckpt.get("metrics") or {}).get("schedule")
+    sched_state = ckpt.get("scheduler_state") or {}
+    if ckpt_schedule == "cosine" or (
+        ckpt_schedule is None
+        and ckpt.get("phase") == "stable"
+        and sched_state.get("decay_start_step") is not None
+        and sched_state.get("decay_style") == "cosine"
+    ):
+        raise ValueError(
+            f"refusing to run cooldown from schedule={ckpt_schedule or 'cosine'!r} "
+            f"checkpoint {src_p}; only 'wsd' checkpoints may enter cooldown"
+        )
     eff_data_dir = str(data_dir if data_dir is not None else ckpt.get("data_dir", ""))
     if not eff_data_dir:
         raise ValueError("missing --data-dir and checkpoint has no recorded data_dir")

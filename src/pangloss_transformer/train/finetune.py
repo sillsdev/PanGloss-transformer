@@ -1249,8 +1249,14 @@ def run_finetune(
     )
     morph_anchor_w_d: torch.Tensor | None = None
     if morph_anchor_weight > 0.0:
-        seeded_mask_d: torch.Tensor | None = None
-        if arm == "pretrained" and uv2_inv is not None:
+        if arm != "pretrained" or uv2_inv is None:
+            logger.warning(
+                "morph_anchor_weight=%s ignored for arm=%r without uv2_inventory "
+                "(ADR 0003 anchors only feature-seeded pretrained affixes)",
+                morph_anchor_weight,
+                arm,
+            )
+        else:
             from ..models.universal_enhancer import target_vocab_to_uv2_tables
 
             tables = target_vocab_to_uv2_tables(vocab, uv2_inv)
@@ -1276,11 +1282,11 @@ def run_finetune(
                 )
                 if eff_feats:
                     seeded_mask_d[mid] = True
-        morph_anchor_w_d = build_morph_anchor_weights(
-            train_morph_counts,
-            anchor_weight=morph_anchor_weight,
-            feature_seeded_mask=seeded_mask_d,
-        ).to(device)
+            morph_anchor_w_d = build_morph_anchor_weights(
+                train_morph_counts,
+                anchor_weight=morph_anchor_weight,
+                feature_seeded_mask=seeded_mask_d,
+            ).to(device)
 
     train_net = maybe_compile(net, enabled=compile_model, mode="default", dynamic=True)
     param_groups = build_finetune_param_groups(

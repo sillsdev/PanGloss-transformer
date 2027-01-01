@@ -19,7 +19,7 @@ from pangloss_transformer.models.universal_enhancer import (  # noqa: E402
     UniversalEnhancerConfig,
     UniversalMorphEnhancer,
 )
-from pangloss_transformer.models.vocab import ID_UNK, SPECIAL_TOKS  # noqa: E402
+from pangloss_transformer.models.vocab import ID_BOS, ID_EOS, ID_UNK, SPECIAL_TOKS  # noqa: E402
 from pangloss_transformer.schema.pangloss_u_v2 import (  # noqa: E402
     SCHEMA_DIGEST,
     SCHEMA_VERSION,
@@ -229,6 +229,26 @@ def test_context_noise_prob_zero_is_clean_and_positive_corrupts_neighbors(tmp_pa
             py_rng=random.Random(0),
         )
 
+    # Special tokens (BOS/EOS/PAD/MASK) must never be corrupted by context noise.
+    ds.rd_root_id[0] = ID_BOS
+    ds.rd_root_id[1] = ID_BOS
+    ds.rd_root_id[6] = ID_EOS
+    ds.rd_root_id[7] = ID_EOS
+    bos_eos_batch = ds.collate_batch(
+        [0],
+        device=torch.device("cpu"),
+        mask_prob=0.0,
+        context_noise_prob=1.0,
+        py_rng=random.Random(1),
+    )
+    ctx_roots = bos_eos_batch["readings"]["root_id"].tolist()
+    ctx_aff = bos_eos_batch["readings"]["aff_mask"].tolist()
+    assert ID_BOS in ctx_roots
+    assert ID_EOS in ctx_roots
+    for rid, amask in zip(ctx_roots, ctx_aff, strict=True):
+        if rid in (ID_BOS, ID_EOS):
+            assert amask == [True]
+
 
 def test_z_loss_increases_loss_and_matches_formula() -> None:
     torch.manual_seed(11)
@@ -383,6 +403,21 @@ def test_pretrain_wsd_token_milestones_cosine_and_cooldown(tmp_path: Path) -> No
     )
     assert res_cos["schedule"] == "cosine"
     assert res_cos["last_lr_scale"] == pytest.approx(0.1, abs=1e-5)
+
+    # Cooldown must refuse cosine checkpoints.
+    cos_ckpt = cos_dir / "stable_last.pt"
+    assert cos_ckpt.is_file()
+    with pytest.raises(ValueError, match="only 'wsd' checkpoints may enter cooldown"):
+        run_cooldown(
+            from_ckpt=cos_ckpt,
+            out_ckpt=tmp_path / "cool_from_cos.pt",
+            mock_labse=True,
+            cooldown_steps=2,
+            batch_size=4,
+            k_neg=8,
+            log_every=0,
+            device_str="cpu",
+        )
 
     with pytest.raises(ValueError, match="requires max_steps or max_sents"):
         run_pretrain(
