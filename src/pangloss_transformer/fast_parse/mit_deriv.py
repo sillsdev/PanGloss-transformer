@@ -13,6 +13,7 @@ is strictly pure Python (zero ``torch``, ``numpy``, or ``spacy`` imports).
 
 from __future__ import annotations
 
+import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -1157,7 +1158,7 @@ def peel_derivation(
     if any(ch.isspace() for ch in clean_lemma) or max_steps < 1:
         return DerivPeelResult(stem=clean_lemma, root_upos=upos_norm, morphs=())
 
-    cur_stem = clean_lemma.lower()
+    cur_stem = unicodedata.normalize("NFC", clean_lemma.lower())
     if not cur_stem.isalpha():
         return DerivPeelResult(stem=clean_lemma, root_upos=upos_norm, morphs=())
 

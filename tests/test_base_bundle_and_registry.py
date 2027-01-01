@@ -541,6 +541,9 @@ def test_https_only_redirect_handler_rejects_downgrades() -> None:
         "\tbase.safetensors",
         "base\n.safetensors",
         "base\x00.safetensors",
+        "base\x7f.safetensors",
+        "base\x80.safetensors",
+        "base\x9f.safetensors",
     ],
 )
 def test_validate_filename_rejects_traversal_drive_and_whitespace(bad_name: str) -> None:
@@ -654,3 +657,55 @@ def test_fp16_overflow_rejected_torch(tmp_path: Path) -> None:
     bf16_ckpt["model_state"]["tok_emb.weight"][0, 0] = 70000.0
     with pytest.raises(ValueError, match="fp16 cast overflowed"):
         export_base_bundle(bf16_ckpt, tmp_path / "t_bf16_ovf", dtype="fp16")
+
+
+def test_validate_pulled_bundle_checks_safetensors_counts_and_symlink_containment(
+    tmp_path: Path,
+) -> None:
+    from pangloss_transformer.export.base_bundle import _validate_pulled_bundle
+
+    ckpt = _sample_ckpt_dict(with_torch=False)
+    bundle_dir = tmp_path / "bundle"
+    export_base_bundle(ckpt, bundle_dir, dtype="fp16", name="base")
+    reg_path = tmp_path / "registry.json"
+    _write_registry_for_bundle(reg_path, bundle_dir)
+    entry = load_registry(reg_path).models["pg-uv2-base-v1"]
+
+    # Valid bundle passes cleanly.
+    _validate_pulled_bundle(bundle_dir, entry)
+
+    # 1. Invalid ufeat_counts length in schema.json fails validation.
+    bad_counts_dir = tmp_path / "bad_counts"
+    export_base_bundle(ckpt, bad_counts_dir, dtype="fp16", name="base")
+    schema_path = bad_counts_dir / "schema.json"
+    bad_schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    bad_schema["ufeat_counts"] = [1, 2, 3]
+    schema_path.write_text(json.dumps(bad_schema, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="ufeat_counts length mismatch"):
+        _validate_pulled_bundle(bad_counts_dir, entry)
+
+    # 2. Corrupt safetensors header (matching manifest SHA/size) fails header validation.
+    bad_st_dir = tmp_path / "bad_st"
+    export_base_bundle(ckpt, bad_st_dir, dtype="fp16", name="base")
+    weights_path = bad_st_dir / "base.safetensors"
+    corrupt_bytes = b"not-a-valid-safetensors-file"
+    weights_path.write_bytes(corrupt_bytes)
+    manifest_path = bad_st_dir / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["files"]["base.safetensors"] = {
+        "bytes": len(corrupt_bytes),
+        "sha256": _sha256_bytes(corrupt_bytes),
+    }
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="safetensors"):
+        _validate_pulled_bundle(bad_st_dir, entry)
+
+    # 3. Escaping symlink inside bundle directory fails containment check.
+    outside_file = tmp_path / "outside_config.json"
+    outside_file.write_bytes((bundle_dir / "config.json").read_bytes())
+    symlink_dir = tmp_path / "symlink_bundle"
+    export_base_bundle(ckpt, symlink_dir, dtype="fp16", name="base")
+    (symlink_dir / "config.json").unlink()
+    (symlink_dir / "config.json").symlink_to(outside_file)
+    with pytest.raises(ValueError, match="escapes bundle directory"):
+        _validate_pulled_bundle(symlink_dir, entry)

@@ -487,3 +487,13 @@ def test_fast_shard_cli_mit_deriv_flag_is_torch_free(tmp_path: Path) -> None:
         check=False,
     )
     assert proc.returncode == 0, proc.stderr
+
+
+def test_peel_derivation_normalizes_nfd_before_isalpha() -> None:
+    # Decomposed NFD string contains combining acute U+0301, where str.isalpha() is False.
+    nfd_lemma = "organizacio\u0301n"
+    assert not nfd_lemma.isalpha()
+    res = peel_derivation("es", "NOUN", nfd_lemma)
+    assert res.root_upos == "VERB"
+    assert res.morphs
+    assert res.morphs[-1].feats == ("DERIV_NMLZ",)

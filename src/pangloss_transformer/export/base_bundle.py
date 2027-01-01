@@ -131,7 +131,7 @@ def _validate_filename(filename: str, *, context: str) -> str:
         "/" in filename
         or "\\" in filename
         or ":" in filename
-        or any(ord(ch) < 32 for ch in filename)
+        or any(ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in filename)
     ):
         raise ValueError(
             f"{context}: filename must not contain path separators, ':', or control chars: "
@@ -775,13 +775,22 @@ def _download_file_verified(
 
 
 def _validate_pulled_bundle(target_dir: Path, entry: RegistryModelEntry) -> None:
+    resolved_root = target_dir.resolve()
+
+    def _require_contained_file(fname: str) -> Path:
+        fpath = target_dir / fname
+        if not fpath.is_file():
+            raise FileNotFoundError(f"{target_dir}: missing required bundle file {fname!r}")
+        if resolved_root not in fpath.resolve().parents:
+            raise ValueError(f"{target_dir}: bundle file {fname!r} escapes bundle directory")
+        return fpath
+
     for required in ("manifest.json", "schema.json", "config.json"):
         if required not in entry.files:
             raise ValueError(
                 f"registry model {entry.name!r}: missing required entry {required!r}"
             )
-        if not (target_dir / required).is_file():
-            raise FileNotFoundError(f"{target_dir}: missing required bundle file {required!r}")
+        _require_contained_file(required)
 
     manifest = _read_json_mapping(target_dir / "manifest.json", context=str(target_dir))
     if manifest.get("format") != BASE_BUNDLE_FORMAT:
@@ -804,10 +813,7 @@ def _validate_pulled_bundle(target_dir: Path, entry: RegistryModelEntry) -> None
         raise ValueError(
             f"registry model {entry.name!r}: missing required weights entry {weights_name!r}"
         )
-    if not (target_dir / weights_name).is_file():
-        raise FileNotFoundError(
-            f"{target_dir}: missing required weights file {weights_name!r}"
-        )
+    weights_path = _require_contained_file(weights_name)
 
     schema_data = _read_json_mapping(target_dir / "schema.json", context=str(target_dir))
     ssv, ssd = _require_schema_fields(schema_data, context=f"{target_dir}/schema.json")
@@ -816,6 +822,21 @@ def _validate_pulled_bundle(target_dir: Path, entry: RegistryModelEntry) -> None
             f"{target_dir}/schema.json: schema identity disagrees with registry "
             f"entry {entry.name!r}"
         )
+    _normalize_counts(
+        schema_data.get("ufeat_counts"),
+        expected_len=UFEAT_V2_DIM,
+        field_name="ufeat_counts",
+    )
+    _normalize_counts(
+        schema_data.get("uslot_counts"),
+        expected_len=USLOT_VOCAB_SIZE,
+        field_name="uslot_counts",
+    )
+    _normalize_counts(
+        schema_data.get("uord_counts"),
+        expected_len=UORD_VOCAB_SIZE,
+        field_name="uord_counts",
+    )
 
     _read_json_mapping(target_dir / "config.json", context=str(target_dir))
 
@@ -840,9 +861,7 @@ def _validate_pulled_bundle(target_dir: Path, entry: RegistryModelEntry) -> None
                 f"{target_dir}/manifest.json: entry {fname!r} has invalid byte size "
                 f"{expected_bytes!r}"
             )
-        fpath = target_dir / fname
-        if not fpath.is_file():
-            raise FileNotFoundError(f"{target_dir}: missing bundle file {fname!r}")
+        fpath = _require_contained_file(fname)
         if fpath.stat().st_size != expected_bytes:
             raise ValueError(
                 f"{target_dir}: byte size mismatch for {fname!r}: "
@@ -854,6 +873,14 @@ def _validate_pulled_bundle(target_dir: Path, entry: RegistryModelEntry) -> None
                 f"{target_dir}: SHA-256 mismatch for {fname!r}: "
                 f"got {actual_sha}, expected {expected_sha}"
             )
+
+    _, st_meta = read_safetensors_pure(weights_path, return_metadata=True)
+    wsv, wsd = _require_schema_fields(st_meta, context=f"{target_dir}/{weights_name}")
+    if wsv != entry.schema_version or wsd != entry.schema_digest:
+        raise ValueError(
+            f"{target_dir}/{weights_name}: schema identity disagrees with registry "
+            f"entry {entry.name!r}"
+        )
 
 
 def pull_base(
