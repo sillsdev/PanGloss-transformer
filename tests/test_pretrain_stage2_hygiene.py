@@ -427,3 +427,100 @@ def test_pretrain_wsd_token_milestones_cosine_and_cooldown(tmp_path: Path) -> No
             schedule="cosine",
             device_str="cpu",
         )
+
+
+def test_pretrain_resume_infers_cosine_schedule(tmp_path: Path) -> None:
+    data_dir = tmp_path / "shards"
+    _write_synthetic_shards(data_dir, n_roots=24, n_sents=16, sent_len=6)
+
+    cos_dir = tmp_path / "cos_out"
+    res1 = run_pretrain(
+        data_dir=data_dir,
+        out_dir=cos_dir,
+        mock_labse=True,
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        schedule="cosine",
+        warmup_steps=1,
+        min_lr_ratio=0.1,
+        batch_size=4,
+        max_steps=4,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res1["schedule"] == "cosine"
+    ckpt_path = cos_dir / "stable_last.pt"
+
+    # Resume without specifying schedule: must infer 'cosine', never stamp 'wsd'.
+    resumed_dir = tmp_path / "cos_resumed"
+    res2 = run_pretrain(
+        data_dir=data_dir,
+        out_dir=resumed_dir,
+        resume_ckpt=ckpt_path,
+        mock_labse=True,
+        sem_dim=16,
+        batch_size=4,
+        max_steps=1,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res2["schedule"] == "cosine"
+    resumed_ckpt = torch.load(
+        resumed_dir / "stable_last.pt", map_location="cpu", weights_only=False
+    )
+    assert resumed_ckpt["schedule"] == "cosine"
+
+    # Legacy checkpoint without top-level/metrics schedule should also infer 'cosine'
+    # from scheduler_state.
+    legacy_ckpt_path = tmp_path / "legacy_cos.pt"
+    legacy = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    legacy.pop("schedule", None)
+    if isinstance(legacy.get("metrics"), dict):
+        legacy["metrics"].pop("schedule", None)
+    torch.save(legacy, legacy_ckpt_path)
+
+    legacy_resumed_dir = tmp_path / "legacy_resumed"
+    res3 = run_pretrain(
+        data_dir=data_dir,
+        out_dir=legacy_resumed_dir,
+        resume_ckpt=legacy_ckpt_path,
+        mock_labse=True,
+        sem_dim=16,
+        batch_size=4,
+        max_steps=1,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res3["schedule"] == "cosine"
+    legacy_resumed = torch.load(
+        legacy_resumed_dir / "stable_last.pt", map_location="cpu", weights_only=False
+    )
+    assert legacy_resumed["schedule"] == "cosine"
+
+    # Explicit override is still honored.
+    override_dir = tmp_path / "override_wsd"
+    res4 = run_pretrain(
+        data_dir=data_dir,
+        out_dir=override_dir,
+        resume_ckpt=ckpt_path,
+        mock_labse=True,
+        sem_dim=16,
+        schedule="wsd",
+        batch_size=4,
+        max_steps=1,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res4["schedule"] == "wsd"

@@ -53,6 +53,21 @@ CKPT_FORMAT = "universal_enhancer_ckpt_v1"
 logger = logging.getLogger(__name__)
 
 
+def _infer_ckpt_schedule(ckpt: Mapping[str, Any]) -> str:
+    """Infer training schedule ('wsd' or 'cosine') from checkpoint metadata."""
+    ckpt_schedule = ckpt.get("schedule") or (ckpt.get("metrics") or {}).get("schedule")
+    if ckpt_schedule is not None:
+        return str(ckpt_schedule)
+    sched_state = ckpt.get("scheduler_state") or {}
+    if (
+        ckpt.get("phase") == "stable"
+        and sched_state.get("decay_start_step") is not None
+        and sched_state.get("decay_style") == "cosine"
+    ):
+        return "cosine"
+    return "wsd"
+
+
 def _parse_int_list(raw: str | None) -> list[int]:
     if not raw:
         return []
@@ -1171,7 +1186,7 @@ def run_pretrain(
     weight_decay: float = 0.01,
     warmup_steps: int = 2000,
     min_lr_ratio: float = 0.08,
-    schedule: str = "wsd",
+    schedule: str | None = None,
     batch_size: int = 64,
     mask_prob: float = 0.15,
     context_noise_prob: float = 0.0,
@@ -1194,7 +1209,7 @@ def run_pretrain(
     device_str: str | None = None,
 ) -> dict[str, Any]:
     """Pretrain ``UniversalMorphEnhancer`` on ``PanGloss-U v2`` shards (WSD or cosine)."""
-    if schedule not in ("wsd", "cosine"):
+    if schedule is not None and schedule not in ("wsd", "cosine"):
         raise ValueError(f"invalid schedule {schedule!r}; expected 'wsd' or 'cosine'")
     enable_fast_cuda(inductor_cache_dir=inductor_cache_dir)
     device = _resolve_device(device_str)
@@ -1229,6 +1244,11 @@ def run_pretrain(
             )
         if model.cfg.n_roots != n_roots:
             raise ValueError(f"checkpoint n_roots={model.cfg.n_roots} != root_vocab={n_roots}")
+        eff_schedule = _infer_ckpt_schedule(ckpt) if schedule is None else schedule
+        if eff_schedule not in ("wsd", "cosine"):
+            raise ValueError(
+                f"invalid checkpoint schedule {eff_schedule!r}; expected 'wsd' or 'cosine'"
+            )
         optimizer = _make_adamw(
             model.param_groups(lr=lr, weight_decay=weight_decay), is_cuda=is_cuda
         )
@@ -1268,6 +1288,7 @@ def run_pretrain(
             if uord_counts is None:
                 uord_counts = computed["uord_counts"]
     else:
+        eff_schedule = "wsd" if schedule is None else schedule
         torch.manual_seed(seed)
         py_rng = random.Random(seed)
         cfg = UniversalEnhancerConfig(
@@ -1290,7 +1311,7 @@ def run_pretrain(
         optimizer = _make_adamw(
             model.param_groups(lr=lr, weight_decay=weight_decay), is_cuda=is_cuda
         )
-        if schedule == "cosine":
+        if eff_schedule == "cosine":
             if max_steps is not None:
                 total_steps = max(1, int(max_steps))
             elif max_sents is not None:
@@ -1359,7 +1380,7 @@ def run_pretrain(
         w_ufeat=w_ufeat,
         mask_inactive_ufeat=mask_inactive_ufeat,
         ufeat_norm=ufeat_norm,
-        schedule=schedule,
+        schedule=eff_schedule,
         seed=seed,
         py_rng=py_rng,
         start_step=start_step,
@@ -1602,7 +1623,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--weight-decay", type=float, default=0.01)
     p_pre.add_argument("--warmup-steps", type=int, default=2000)
     p_pre.add_argument("--min-lr-ratio", type=float, default=0.08)
-    p_pre.add_argument("--schedule", choices=["wsd", "cosine"], default="wsd")
+    p_pre.add_argument(
+        "--schedule",
+        choices=["wsd", "cosine"],
+        default=None,
+        help="LR schedule (default: 'wsd' for fresh runs; inferred from checkpoint on --resume).",
+    )
     p_pre.add_argument("--batch-size", type=int, default=64)
     p_pre.add_argument("--mask-prob", type=float, default=0.15)
     p_pre.add_argument("--context-noise-prob", type=float, default=0.0)
