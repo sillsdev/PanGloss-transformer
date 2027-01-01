@@ -8,6 +8,7 @@ import json
 import subprocess
 import sys
 import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from pangloss_transformer import cli
 from pangloss_transformer.export.base_bundle import (
     BASE_BUNDLE_FORMAT,
     REGISTRY_VERSION,
+    _HttpsOnlyRedirectHandler,
+    _validate_filename,
     export_base_bundle,
     list_registry_models,
     load_base_bundle,
@@ -366,7 +369,8 @@ def test_pull_base_primary_mirror_fallback_cache_and_errors(tmp_path: Path) -> N
             cache_dir=bad_cache,
             opener=always_bad,
         )
-    assert not list((bad_cache / "pg-uv2-base-v1").glob("*.part.*"))
+    assert not (bad_cache / "pg-uv2-base-v1").exists()
+    assert [p.name for p in bad_cache.iterdir()] == []
 
     # 4b. Byte size mismatch across all mirrors also fails fast with no temp file.
     def always_short(url: str) -> _BytesResponse:
@@ -383,7 +387,8 @@ def test_pull_base_primary_mirror_fallback_cache_and_errors(tmp_path: Path) -> N
             cache_dir=short_cache,
             opener=always_short,
         )
-    assert not list((short_cache / "pg-uv2-base-v1").glob("*.part.*"))
+    assert not (short_cache / "pg-uv2-base-v1").exists()
+    assert [p.name for p in short_cache.iterdir()] == []
 
     # 5. Mismatched schema_digest in registry rejects BEFORE calling opener.
     bad_reg = tmp_path / "bad_schema_registry.json"
@@ -441,11 +446,13 @@ def test_pull_base_cli_list_is_torch_free(tmp_path: Path) -> None:
     assert proc.returncode == 0, proc.stderr
     assert "No base models registered." in proc.stdout
 
-    # Also verify pull_base itself runs cleanly with sys.modules['torch'] = None.
+    # Also verify pull_base --list and full pull_base() download/verify run torch-free.
     src_bundle = tmp_path / "bundle"
     export_base_bundle(_sample_ckpt_dict(with_torch=False), src_bundle, dtype="fp16", name="base")
     local_reg = tmp_path / "reg.json"
-    _write_registry_for_bundle(local_reg, src_bundle)
+    payloads = _write_registry_for_bundle(local_reg, src_bundle)
+    payload_map = {k: v.hex() for k, v in payloads.items()}
+    pulled_out = tmp_path / "torch_free_pulled"
     script_list = (
         "import sys\n"
         "sys.modules['torch'] = None\n"
@@ -461,3 +468,185 @@ def test_pull_base_cli_list_is_torch_free(tmp_path: Path) -> None:
     )
     assert proc2.returncode == 0, proc2.stderr
     assert "pg-uv2-base-v1" in proc2.stdout
+
+    script_pull = (
+        "import io, sys\n"
+        "sys.modules['torch'] = None\n"
+        "from pangloss_transformer.export.base_bundle import pull_base, load_base_bundle\n"
+        f"raw = {payload_map!r}\n"
+        "class _Resp(io.BytesIO):\n"
+        "    def __enter__(self): return self\n"
+        "    def __exit__(self, *exc): self.close()\n"
+        "def fake_open(url):\n"
+        "    return _Resp(bytes.fromhex(raw[url.rsplit('/', 1)[-1]]))\n"
+        f"out = pull_base('pg-uv2-base-v1', registry_path={str(local_reg)!r}, "
+        f"out_dir={str(pulled_out)!r}, opener=fake_open)\n"
+        "cfg, state, _ = load_base_bundle(out)\n"
+        "assert cfg['d_model'] == 16 and 'tok_emb.weight' in state\n"
+        "assert sys.modules['torch'] is None\n"
+    )
+    proc3 = subprocess.run(
+        [sys.executable, "-c", script_pull],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc3.returncode == 0, proc3.stderr
+    assert (pulled_out / "base.safetensors").is_file()
+
+
+def test_https_only_redirect_handler_rejects_downgrades() -> None:
+    handler = _HttpsOnlyRedirectHandler()
+    req = urllib.request.Request("https://github.example.org/releases/base.safetensors")
+
+    for bad_target in (
+        "http://insecure.example.org/base.safetensors",
+        "ftp://files.example.org/base.safetensors",
+        "file:///etc/passwd",
+        "//insecure.example.org/base.safetensors",
+    ):
+        if bad_target.startswith("//"):
+            # Protocol-relative from https stays https -> allowed.
+            redirected = handler.redirect_request(
+                req, None, 302, "Found", {}, bad_target
+            )
+            assert redirected is not None
+            assert redirected.full_url.startswith("https://")
+        else:
+            with pytest.raises(ValueError, match="https://"):
+                handler.redirect_request(req, None, 302, "Found", {}, bad_target)
+
+    ok_redirect = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://objects.example.org/base.safetensors"
+    )
+    assert ok_redirect is not None
+    assert ok_redirect.full_url == "https://objects.example.org/base.safetensors"
+
+
+@pytest.mark.parametrize(
+    "bad_name",
+    [
+        "",
+        ".",
+        "..",
+        "../base.safetensors",
+        "sub/base.safetensors",
+        "sub\\base.safetensors",
+        "C:base.safetensors",
+        "C:\\base.safetensors",
+        "base:stream.safetensors",
+        " base.safetensors",
+        "base.safetensors ",
+        "\tbase.safetensors",
+        "base\n.safetensors",
+        "base\x00.safetensors",
+    ],
+)
+def test_validate_filename_rejects_traversal_drive_and_whitespace(bad_name: str) -> None:
+    with pytest.raises(ValueError):
+        _validate_filename(bad_name, context="test")
+
+
+def test_pull_base_atomic_staging_rollback_on_second_file_failure(tmp_path: Path) -> None:
+    src_bundle = tmp_path / "src_bundle"
+    export_base_bundle(_sample_ckpt_dict(with_torch=False), src_bundle, dtype="fp16", name="base")
+    reg_path = tmp_path / "registry.json"
+    payloads = _write_registry_for_bundle(reg_path, src_bundle)
+
+    # First file (base.safetensors) succeeds; second file (config.json) fails SHA-256.
+    seen_files: list[str] = []
+
+    def fail_on_second(url: str) -> _BytesResponse:
+        fname = url.rsplit("/", 1)[-1]
+        seen_files.append(fname)
+        if fname == "config.json":
+            return _BytesResponse(b"corrupted-config")
+        return _BytesResponse(payloads[fname])
+
+    # Case 1: target directory does not exist beforehand -> stays absent, zero leftovers.
+    fresh_out = tmp_path / "fresh_out"
+    with pytest.raises(ValueError, match="byte size mismatch"):
+        pull_base(
+            "pg-uv2-base-v1",
+            registry_path=reg_path,
+            out_dir=fresh_out,
+            opener=fail_on_second,
+        )
+    assert "base.safetensors" in seen_files
+    assert "config.json" in seen_files
+    assert not fresh_out.exists()
+    assert not [p.name for p in tmp_path.iterdir() if ".tmp." in p.name or ".bak." in p.name]
+
+    # Case 2: existing target directory with sentinel file -> preserved untouched.
+    existing_out = tmp_path / "existing_out"
+    existing_out.mkdir()
+    sentinel = existing_out / "keep.txt"
+    sentinel.write_text("original", encoding="utf-8")
+    with pytest.raises(ValueError, match="byte size mismatch"):
+        pull_base(
+            "pg-uv2-base-v1",
+            registry_path=reg_path,
+            out_dir=existing_out,
+            opener=fail_on_second,
+        )
+    assert sentinel.read_text(encoding="utf-8") == "original"
+    assert not (existing_out / "base.safetensors").exists()
+    assert not [p.name for p in tmp_path.iterdir() if ".tmp." in p.name or ".bak." in p.name]
+
+    # Case 3: missing required manifest.json in registry fails before swap.
+    incomplete_reg = tmp_path / "incomplete_reg.json"
+    reg_data = json.loads(reg_path.read_text(encoding="utf-8"))
+    del reg_data["models"]["pg-uv2-base-v1"]["files"]["manifest.json"]
+    incomplete_reg.write_text(json.dumps(reg_data), encoding="utf-8")
+
+    def all_ok(url: str) -> _BytesResponse:
+        return _BytesResponse(payloads[url.rsplit("/", 1)[-1]])
+
+    incomplete_out = tmp_path / "incomplete_out"
+    with pytest.raises(ValueError, match="missing required entry 'manifest.json'"):
+        pull_base(
+            "pg-uv2-base-v1",
+            registry_path=incomplete_reg,
+            out_dir=incomplete_out,
+            opener=all_ok,
+        )
+    assert not incomplete_out.exists()
+    assert not [p.name for p in tmp_path.iterdir() if ".tmp." in p.name or ".bak." in p.name]
+
+
+def test_export_base_bundle_rejects_fp16_overflow(tmp_path: Path) -> None:
+    # NumPy float32 overflow.
+    np_ckpt = _sample_ckpt_dict(with_torch=False)
+    np_ckpt["model_state"]["tok_emb.weight"][0, 0] = 70000.0
+    with pytest.raises(ValueError, match="fp16 cast overflowed"):
+        export_base_bundle(np_ckpt, tmp_path / "np_ovf", dtype="fp16")
+    assert not (tmp_path / "np_ovf").exists()
+
+    # Negative overflow also rejected.
+    np_ckpt_neg = _sample_ckpt_dict(with_torch=False)
+    np_ckpt_neg["model_state"]["tok_emb.weight"][0, 0] = -70000.0
+    with pytest.raises(ValueError, match="fp16 cast overflowed"):
+        export_base_bundle(np_ckpt_neg, tmp_path / "np_neg_ovf", dtype="fp16")
+
+    # fp32 export accepts 70000.0 cleanly.
+    export_base_bundle(np_ckpt, tmp_path / "np_f32_ok", dtype="fp32")
+    _, state_f32, _ = load_base_bundle(tmp_path / "np_f32_ok")
+    assert float(state_f32["tok_emb.weight"][0, 0]) == 70000.0
+
+    # PyTorch float32 and bfloat16 overflow rejected.
+    t_ckpt = _sample_ckpt_dict(with_torch=True)
+    t_ckpt["model_state"]["norm.scale"][0] = 70000.0
+    with pytest.raises(ValueError, match="fp16 cast overflowed"):
+        export_base_bundle(t_ckpt, tmp_path / "t_f32_ovf", dtype="fp16")
+
+    bf16_ckpt = _sample_ckpt_dict(with_torch=True)
+    bf16_ckpt["model_state"]["tok_emb.weight"][0, 0] = 70000.0
+    with pytest.raises(ValueError, match="fp16 cast overflowed"):
+        export_base_bundle(bf16_ckpt, tmp_path / "t_bf16_ovf", dtype="fp16")
+
+    # Pre-existing inf is not misreported as a newly created overflow.
+    inf_ckpt = _sample_ckpt_dict(with_torch=False)
+    inf_ckpt["model_state"]["norm.scale"][0] = np.inf
+    export_base_bundle(inf_ckpt, tmp_path / "np_existing_inf", dtype="fp16")
+    _, inf_state, _ = load_base_bundle(tmp_path / "np_existing_inf")
+    assert np.isinf(inf_state["norm.scale"][0])

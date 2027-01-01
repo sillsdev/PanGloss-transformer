@@ -123,8 +123,20 @@ def _validate_simple_name(name: str, *, label: str = "name") -> str:
 def _validate_filename(filename: str, *, context: str) -> str:
     if not isinstance(filename, str) or not filename or filename in (".", ".."):
         raise ValueError(f"{context}: invalid filename {filename!r}")
-    if "/" in filename or "\\" in filename or "\x00" in filename:
-        raise ValueError(f"{context}: filename must not contain path separators: {filename!r}")
+    if filename != filename.strip():
+        raise ValueError(
+            f"{context}: filename must not have leading or trailing whitespace: {filename!r}"
+        )
+    if (
+        "/" in filename
+        or "\\" in filename
+        or ":" in filename
+        or any(ord(ch) < 32 for ch in filename)
+    ):
+        raise ValueError(
+            f"{context}: filename must not contain path separators, ':', or control chars: "
+            f"{filename!r}"
+        )
     if Path(filename).name != filename:
         raise ValueError(f"{context}: invalid filename {filename!r}")
     return filename
@@ -222,14 +234,32 @@ def _tensor_to_numpy(value: Any, *, target_dtype: str) -> np.ndarray:
     elif hasattr(value, "detach") and hasattr(value, "cpu") and hasattr(value, "numpy"):
         tensor = value.detach().cpu()
         if hasattr(tensor, "is_floating_point") and bool(tensor.is_floating_point()):
-            tensor = tensor.half() if target_dtype == "fp16" else tensor.float()
-        arr = tensor.numpy()
+            if target_dtype == "fp16":
+                # Promote bfloat16 to float32 before numpy conversion so the overflow
+                # check detects newly created infs without importing torch here.
+                if "bfloat16" in str(getattr(tensor, "dtype", "")):
+                    arr = tensor.float().numpy()
+                else:
+                    arr = tensor.numpy()
+            else:
+                arr = tensor.float().numpy()
+        else:
+            arr = tensor.numpy()
     else:
         arr = np.asarray(value)
 
     if np.issubdtype(arr.dtype, np.floating):
-        np_target = np.float16 if target_dtype == "fp16" else np.float32
-        arr = arr.astype(np_target, copy=False)
+        if target_dtype == "fp16":
+            already_inf = np.isinf(arr)
+            with np.errstate(over="ignore"):
+                casted = arr.astype(np.float16, copy=False)
+            if np.any(np.isinf(casted) & ~already_inf):
+                raise ValueError(
+                    "fp16 cast overflowed finite float values to inf (|x| > 65504)"
+                )
+            arr = casted
+        else:
+            arr = arr.astype(np.float32, copy=False)
     return np.ascontiguousarray(arr)
 
 
@@ -654,10 +684,28 @@ def _file_matches(path: Path, entry: RegistryFileEntry) -> bool:
     return compute_file_sha256(path) == entry.sha256
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject redirects to non-HTTPS schemes (e.g. ``https://`` -> ``http://`` or ``ftp://``)."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_https_url(resolved, context="pull_base redirect")
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def _open_url(url: str, *, opener: URLOpener | None, timeout: float) -> Any:
     if opener is not None:
         return opener(url)
-    return urllib.request.urlopen(url, timeout=timeout)  # noqa: S310
+    url_opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler())
+    return url_opener.open(url, timeout=timeout)  # noqa: S310
 
 
 def _download_file_verified(
@@ -726,17 +774,86 @@ def _download_file_verified(
     )
 
 
-def _validate_pulled_schema(target_dir: Path, entry: RegistryModelEntry) -> None:
-    for fname in ("manifest.json", "schema.json"):
+def _validate_pulled_bundle(target_dir: Path, entry: RegistryModelEntry) -> None:
+    for required in ("manifest.json", "schema.json", "config.json"):
+        if required not in entry.files:
+            raise ValueError(
+                f"registry model {entry.name!r}: missing required entry {required!r}"
+            )
+        if not (target_dir / required).is_file():
+            raise FileNotFoundError(f"{target_dir}: missing required bundle file {required!r}")
+
+    manifest = _read_json_mapping(target_dir / "manifest.json", context=str(target_dir))
+    if manifest.get("format") != BASE_BUNDLE_FORMAT:
+        raise ValueError(
+            f"{target_dir}/manifest.json: unsupported bundle format {manifest.get('format')!r}, "
+            f"expected {BASE_BUNDLE_FORMAT!r}"
+        )
+    msv, msd = _require_schema_fields(manifest, context=f"{target_dir}/manifest.json")
+    if msv != entry.schema_version or msd != entry.schema_digest:
+        raise ValueError(
+            f"{target_dir}/manifest.json: schema identity disagrees with registry "
+            f"entry {entry.name!r}"
+        )
+
+    weights_file = manifest.get("weights_file")
+    if not isinstance(weights_file, str):
+        raise ValueError(f"{target_dir}/manifest.json: missing or invalid 'weights_file'")
+    weights_name = _validate_filename(weights_file, context=f"{target_dir}/manifest.json")
+    if weights_name not in entry.files:
+        raise ValueError(
+            f"registry model {entry.name!r}: missing required weights entry {weights_name!r}"
+        )
+    if not (target_dir / weights_name).is_file():
+        raise FileNotFoundError(
+            f"{target_dir}: missing required weights file {weights_name!r}"
+        )
+
+    schema_data = _read_json_mapping(target_dir / "schema.json", context=str(target_dir))
+    ssv, ssd = _require_schema_fields(schema_data, context=f"{target_dir}/schema.json")
+    if ssv != entry.schema_version or ssd != entry.schema_digest:
+        raise ValueError(
+            f"{target_dir}/schema.json: schema identity disagrees with registry "
+            f"entry {entry.name!r}"
+        )
+
+    _read_json_mapping(target_dir / "config.json", context=str(target_dir))
+
+    manifest_files = manifest.get("files")
+    if not isinstance(manifest_files, Mapping):
+        raise ValueError(f"{target_dir}/manifest.json: 'files' must be a mapping")
+    for required in (weights_name, "config.json", "schema.json"):
+        if required not in manifest_files:
+            raise ValueError(
+                f"{target_dir}/manifest.json: missing required entry {required!r}"
+            )
+    for raw_name, meta in manifest_files.items():
+        fname = _validate_filename(str(raw_name), context=f"{target_dir}/manifest.json")
+        if not isinstance(meta, Mapping):
+            raise ValueError(f"{target_dir}/manifest.json: entry {fname!r} must be a mapping")
+        expected_sha = _normalize_sha256(meta.get("sha256"), context=f"{target_dir}/{fname}")
+        expected_bytes = meta.get("bytes")
+        if isinstance(expected_bytes, bool) or not isinstance(expected_bytes, int) or (
+            expected_bytes < 0
+        ):
+            raise ValueError(
+                f"{target_dir}/manifest.json: entry {fname!r} has invalid byte size "
+                f"{expected_bytes!r}"
+            )
         fpath = target_dir / fname
-        if fpath.is_file():
-            payload = _read_json_mapping(fpath, context=str(target_dir))
-            sv, sd = _require_schema_fields(payload, context=f"{target_dir}/{fname}")
-            if sv != entry.schema_version or sd != entry.schema_digest:
-                raise ValueError(
-                    f"{target_dir}/{fname}: schema identity disagrees with registry "
-                    f"entry {entry.name!r}"
-                )
+        if not fpath.is_file():
+            raise FileNotFoundError(f"{target_dir}: missing bundle file {fname!r}")
+        if fpath.stat().st_size != expected_bytes:
+            raise ValueError(
+                f"{target_dir}: byte size mismatch for {fname!r}: "
+                f"got {fpath.stat().st_size}, expected {expected_bytes}"
+            )
+        actual_sha = compute_file_sha256(fpath)
+        if actual_sha != expected_sha:
+            raise ValueError(
+                f"{target_dir}: SHA-256 mismatch for {fname!r}: "
+                f"got {actual_sha}, expected {expected_sha}"
+            )
 
 
 def pull_base(
@@ -750,10 +867,10 @@ def pull_base(
 ) -> Path:
     """Download, verify, and cache a registered universal base-model bundle.
 
-    Uses only stdlib HTTPS downloads (zero torch). Downloads each file
-    atomically through a temporary file, tries mirror URLs in order on failure,
-    verifies SHA-256 digests and byte counts, and enforces ``schema_digest``
-    compatibility before returning the local bundle directory.
+    Uses only stdlib HTTPS downloads (zero torch). Downloads and validates all
+    files inside a sibling staging directory, enforces HTTPS-only redirects,
+    checks SHA-256 digests, byte counts, required files, and ``schema_digest``,
+    and atomically swaps into ``target_dir`` only after every check passes.
     """
     clean_name = _validate_simple_name(name, label="model name")
     registry = load_registry(registry_path)
@@ -776,24 +893,31 @@ def pull_base(
         cache_root = Path(cache_dir) if cache_dir is not None else default_cache_dir()
         target_dir = cache_root / clean_name
 
+    if target_dir.exists() and not target_dir.is_dir():
+        raise NotADirectoryError(f"target path exists and is not a directory: {target_dir}")
+
     # Fast cache-hit path: all declared files exist and match SHA-256 + schema.
     if target_dir.is_dir() and all(
         _file_matches(target_dir / fname, fentry) for fname, fentry in entry.files.items()
     ):
-        _validate_pulled_schema(target_dir, entry)
+        _validate_pulled_bundle(target_dir, entry)
         return target_dir
 
-    target_dir.mkdir(parents=True, exist_ok=True)
-    for fname, fentry in sorted(entry.files.items()):
-        dst_path = target_dir / fname
-        if _file_matches(dst_path, fentry):
-            continue
-        _download_file_verified(
-            fentry,
-            dst_path,
-            opener=opener,
-            timeout=timeout,
-        )
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".{target_dir.name}.tmp.", dir=target_dir.parent))
+    try:
+        for fname, fentry in sorted(entry.files.items()):
+            _download_file_verified(
+                fentry,
+                stage_dir / fname,
+                opener=opener,
+                timeout=timeout,
+            )
+        _validate_pulled_bundle(stage_dir, entry)
+        _atomic_replace_dir(stage_dir, target_dir)
+    except BaseException:
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
 
-    _validate_pulled_schema(target_dir, entry)
     return target_dir
