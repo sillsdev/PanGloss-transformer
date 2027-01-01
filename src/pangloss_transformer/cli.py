@@ -28,6 +28,18 @@ def _parse_csv(raw: str | None) -> tuple[str, ...] | None:
     return items or None
 
 
+def _parse_int_list(raw: str | None) -> list[int]:
+    if not raw:
+        return []
+    out: list[int] = []
+    for part in raw.replace(",", " ").split():
+        val = int(part)
+        if val <= 0:
+            raise ValueError(f"milestone must be positive, got {val}")
+        out.append(val)
+    return sorted(set(out))
+
+
 def _parse_kv_pairs(items: Sequence[str] | None, *, flag: str) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in items or ():
@@ -450,6 +462,302 @@ def _cmd_export_base(args: argparse.Namespace) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     except (FileNotFoundError, ImportError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_pretrain(args: argparse.Namespace) -> int:
+    # Lazy imports keep cli.py strictly torch-free for --help and lightweight subcommands.
+    import json
+
+    try:
+        milestones = _parse_int_list(args.milestones)
+        wsd_milestones = _parse_int_list(args.wsd_milestones)
+        from .train.pretrain import run_pretrain
+
+        res = run_pretrain(
+            data_dir=args.data_dir,
+            out_dir=args.out_dir,
+            labse_table_path=args.labse_table,
+            mock_labse=bool(args.mock_labse),
+            resume_ckpt=args.resume,
+            out_ckpt=args.out_ckpt,
+            d_model=args.d_model,
+            n_layers=args.n_layers,
+            n_heads=args.n_heads,
+            d_ff=args.d_ff,
+            sem_dim=args.sem_dim,
+            sem_bottleneck=args.sem_bottleneck,
+            max_seq_len=args.max_seq_len,
+            dropout=args.dropout,
+            delta_dropout=args.delta_dropout,
+            delta_wd=args.delta_wd,
+            max_delta_roots=args.max_delta_roots,
+            bundle_flatten_p=args.bundle_flatten_p,
+            qk_norm=bool(args.qk_norm),
+            lr=args.lr,
+            weight_decay=args.weight_decay,
+            warmup_steps=args.warmup_steps,
+            min_lr_ratio=args.min_lr_ratio,
+            schedule=args.schedule,
+            batch_size=args.batch_size,
+            mask_prob=args.mask_prob,
+            context_noise_prob=args.context_noise_prob,
+            z_loss_weight=args.z_loss_weight,
+            k_neg=args.k_neg,
+            grad_clip=args.grad_clip,
+            w_root=args.w_root,
+            w_upos=args.w_upos,
+            w_ufeat=args.w_ufeat,
+            mask_inactive_ufeat=bool(args.mask_inactive_ufeat),
+            ufeat_norm=args.ufeat_norm,
+            max_sents=args.max_sents,
+            max_steps=args.max_steps,
+            milestones=milestones,
+            wsd_milestones=wsd_milestones,
+            log_every=args.log_every,
+            seed=args.seed,
+            compile_model=bool(args.compile),
+            inductor_cache_dir=args.inductor_cache_dir,
+            device_str=args.device,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ImportError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: pretrain failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_cooldown(args: argparse.Namespace) -> int:
+    import json
+
+    try:
+        from .train.pretrain import run_cooldown
+
+        res = run_cooldown(
+            from_ckpt=args.from_ckpt,
+            out_ckpt=args.out_ckpt,
+            data_dir=args.data_dir,
+            labse_table_path=args.labse_table,
+            mock_labse=bool(args.mock_labse),
+            cooldown_sents=args.cooldown_sents,
+            cooldown_steps=args.cooldown_steps,
+            decay_style=args.decay_style,
+            min_lr_ratio=args.min_lr_ratio,
+            batch_size=args.batch_size,
+            mask_prob=args.mask_prob,
+            context_noise_prob=args.context_noise_prob,
+            z_loss_weight=args.z_loss_weight,
+            k_neg=args.k_neg,
+            grad_clip=args.grad_clip,
+            w_root=args.w_root,
+            w_upos=args.w_upos,
+            w_ufeat=args.w_ufeat,
+            mask_inactive_ufeat=bool(args.mask_inactive_ufeat),
+            ufeat_norm=args.ufeat_norm,
+            log_every=args.log_every,
+            compile_model=bool(args.compile),
+            inductor_cache_dir=args.inductor_cache_dir,
+            device_str=args.device,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ImportError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: cooldown failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_finetune(args: argparse.Namespace) -> int:
+    import json
+
+    try:
+        from .train.finetune import run_finetune
+
+        res = run_finetune(
+            lang=args.lang,
+            data_bundle=args.data_bundle,
+            arm=args.arm,
+            seed=args.seed,
+            pretrained_ckpt=args.pretrained_ckpt,
+            epochs=args.epochs,
+            batch_size=args.batch_size,
+            lr=args.lr,
+            backbone_lr=args.backbone_lr,
+            weight_decay=args.weight_decay,
+            freeze_unseen=bool(args.freeze_unseen),
+            root_anchor_lambda=args.root_anchor_lambda,
+            root_anchor_tau=args.root_anchor_tau,
+            morph_anchor_weight=args.morph_anchor_weight,
+            lp_ft_warmup_epochs=args.lp_ft_warmup_epochs,
+            leipzig_seed=bool(args.leipzig_seed),
+            leipzig_overlay=bool(args.leipzig_overlay),
+            min_ufeat_count=args.min_ufeat_count,
+            affix_compose=args.affix_compose,
+            overwrite_gloss_seeds=bool(args.overwrite_gloss_seeds),
+            eval_every=args.eval_every,
+            export_pgmlm1_path=args.export_pgmlm1,
+            grammar_hash_str=args.grammar_hash,
+            vocab_hash_str=args.vocab_hash,
+            out_jsonl=args.out_jsonl,
+            compile_model=bool(args.compile),
+            device_str=args.device,
+        )
+        print(json.dumps(res, indent=2))
+        return 0
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ImportError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: finetune failed: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_eval_pareto(args: argparse.Namespace) -> int:
+    import json
+
+    from .eval.metrics import ParetoRow, format_pareto_markdown
+
+    _allowed_keys = {
+        "name",
+        "int8_bytes",
+        "int8_mib",
+        "cpu_latency_ms",
+        "held_out_nll",
+        "unseen_root_nll",
+        "speller_top1",
+        "multiblimp",
+        "babylm",
+        "notes",
+    }
+    try:
+        in_path = Path(args.in_json)
+        payload = json.loads(in_path.read_text(encoding="utf-8"))
+        if isinstance(payload, dict) and isinstance(payload.get("rows"), list):
+            raw_rows = payload["rows"]
+        elif isinstance(payload, list):
+            raw_rows = payload
+        else:
+            raise ValueError(
+                f"{in_path}: expected JSON list of row objects or {{\"rows\": [...]}}"
+            )
+        rows: list[ParetoRow] = []
+        for idx, item in enumerate(raw_rows):
+            if not isinstance(item, dict):
+                raise ValueError(f"row {idx}: expected JSON object")
+            extra = sorted(set(item.keys()) - _allowed_keys)
+            if extra:
+                raise ValueError(f"row {idx}: unexpected keys {extra}")
+            rows.append(
+                ParetoRow(
+                    name=item["name"],
+                    int8_bytes=item["int8_bytes"],
+                    cpu_latency_ms=item["cpu_latency_ms"],
+                    held_out_nll=item.get("held_out_nll"),
+                    unseen_root_nll=item.get("unseen_root_nll"),
+                    speller_top1=item.get("speller_top1"),
+                    multiblimp=item.get("multiblimp"),
+                    babylm=item.get("babylm"),
+                    notes=item.get("notes", ""),
+                )
+            )
+        markdown = format_pareto_markdown(rows)
+        if args.out_md:
+            out_path = Path(args.out_md)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(markdown, encoding="utf-8")
+            print(f"OK [eval/pareto]: wrote {out_path} ({len(rows)} rows)")
+        else:
+            sys.stdout.write(markdown)
+        return 0
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_eval_blimp(args: argparse.Namespace) -> int:
+    import json
+
+    from .eval.blimp import evaluate_minimal_pairs, load_minimal_pairs
+
+    class _TableScorer:
+        def __init__(self, table: dict[str, tuple[float, int]]) -> None:
+            self._table = table
+
+        def score_sentence(self, text: str) -> tuple[float, int]:
+            if text not in self._table:
+                raise ValueError(f"missing precomputed score for sentence: {text!r}")
+            return self._table[text]
+
+    try:
+        pairs = load_minimal_pairs(args.pairs, file_format=args.format)
+        scores_path = Path(args.scores)
+        table: dict[str, tuple[float, int]] = {}
+        with scores_path.open("r", encoding="utf-8") as fh:
+            for line_no, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                rec = json.loads(line)
+                if not isinstance(rec, dict):
+                    raise ValueError(f"{scores_path}:{line_no}: expected JSON object")
+                if "sentence" in rec:
+                    sent = rec["sentence"]
+                elif "text" in rec:
+                    sent = rec["text"]
+                else:
+                    raise ValueError(
+                        f"{scores_path}:{line_no}: missing 'sentence' (or 'text') key"
+                    )
+                if not isinstance(sent, str) or not sent.strip():
+                    raise ValueError(
+                        f"{scores_path}:{line_no}: sentence must be a non-empty string"
+                    )
+                if sent in table:
+                    raise ValueError(
+                        f"{scores_path}:{line_no}: duplicate score entry for {sent!r}"
+                    )
+                if "sum_logp" not in rec or "n_words" not in rec:
+                    raise ValueError(
+                        f"{scores_path}:{line_no}: missing required 'sum_logp' / 'n_words'"
+                    )
+                table[sent] = (rec["sum_logp"], rec["n_words"])
+
+        result = evaluate_minimal_pairs(
+            pairs,
+            _TableScorer(table),
+            tie_policy=args.tie_policy,
+        )
+        rendered = json.dumps(result.to_dict(), indent=2, allow_nan=False) + "\n"
+        if args.out_json:
+            out_path = Path(args.out_json)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(rendered, encoding="utf-8")
+            print(f"OK [eval/blimp]: wrote {out_path} ({result.overall.n_pairs} pairs)")
+        else:
+            sys.stdout.write(rendered)
+        return 0
+    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, OSError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 
@@ -889,6 +1197,218 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    pretrain_parser = subparsers.add_parser(
+        "pretrain",
+        help="Pretrain UniversalMorphEnhancer on PanGloss-U v2 shards (WSD or cosine).",
+    )
+    pretrain_parser.add_argument(
+        "--data-dir",
+        required=True,
+        help="Directory with shards and root_vocab.json.",
+    )
+    pretrain_parser.add_argument(
+        "--out-dir",
+        required=True,
+        help="Output directory for milestone checkpoints.",
+    )
+    pretrain_parser.add_argument(
+        "--labse-table",
+        default=None,
+        help="Path to labse_table.pt [V, sem_dim].",
+    )
+    pretrain_parser.add_argument(
+        "--mock-labse",
+        action="store_true",
+        help="Use deterministic mock vectors for synthetic CPU runs.",
+    )
+    pretrain_parser.add_argument(
+        "--resume",
+        default=None,
+        help="Resume a stable WSD or cosine checkpoint (.pt).",
+    )
+    pretrain_parser.add_argument(
+        "--out-ckpt",
+        default=None,
+        help="Optional explicit final checkpoint path.",
+    )
+    pretrain_parser.add_argument("--d-model", type=int, default=192)
+    pretrain_parser.add_argument("--n-layers", type=int, default=4)
+    pretrain_parser.add_argument("--n-heads", type=int, default=6)
+    pretrain_parser.add_argument("--d-ff", type=int, default=512)
+    pretrain_parser.add_argument("--sem-dim", type=int, default=768)
+    pretrain_parser.add_argument("--sem-bottleneck", type=int, default=64)
+    pretrain_parser.add_argument("--max-seq-len", type=int, default=128)
+    pretrain_parser.add_argument("--dropout", type=float, default=0.1)
+    pretrain_parser.add_argument("--delta-dropout", type=float, default=0.30)
+    pretrain_parser.add_argument("--delta-wd", type=float, default=1.0)
+    pretrain_parser.add_argument("--max-delta-roots", type=int, default=None)
+    pretrain_parser.add_argument("--bundle-flatten-p", type=float, default=0.30)
+    pretrain_parser.add_argument("--qk-norm", action="store_true")
+    pretrain_parser.add_argument("--lr", type=float, default=3e-4)
+    pretrain_parser.add_argument("--weight-decay", type=float, default=0.01)
+    pretrain_parser.add_argument("--warmup-steps", type=int, default=2000)
+    pretrain_parser.add_argument("--min-lr-ratio", type=float, default=0.08)
+    pretrain_parser.add_argument(
+        "--schedule",
+        choices=("wsd", "cosine"),
+        default=None,
+        help="LR schedule (default: 'wsd' for fresh runs; inferred from checkpoint on --resume).",
+    )
+    pretrain_parser.add_argument("--batch-size", type=int, default=64)
+    pretrain_parser.add_argument("--mask-prob", type=float, default=0.15)
+    pretrain_parser.add_argument("--context-noise-prob", type=float, default=0.0)
+    pretrain_parser.add_argument("--z-loss-weight", type=float, default=0.0)
+    pretrain_parser.add_argument("--k-neg", type=int, default=4096)
+    pretrain_parser.add_argument("--grad-clip", type=float, default=1.0)
+    pretrain_parser.add_argument("--w-root", type=float, default=1.0)
+    pretrain_parser.add_argument("--w-upos", type=float, default=1.0)
+    pretrain_parser.add_argument("--w-ufeat", type=float, default=1.0)
+    pretrain_parser.add_argument("--mask-inactive-ufeat", action="store_true")
+    pretrain_parser.add_argument("--ufeat-norm", choices=("mean", "sum"), default="mean")
+    pretrain_parser.add_argument("--max-sents", type=int, default=None)
+    pretrain_parser.add_argument("--max-steps", type=int, default=None)
+    pretrain_parser.add_argument("--milestones", type=str, default="250000,1000000,5000000")
+    pretrain_parser.add_argument("--wsd-milestones", type=str, default="")
+    pretrain_parser.add_argument("--log-every", type=int, default=100)
+    pretrain_parser.add_argument("--seed", type=int, default=42)
+    pretrain_parser.add_argument("--compile", action="store_true")
+    pretrain_parser.add_argument("--inductor-cache-dir", default=None)
+    pretrain_parser.add_argument("--device", default=None)
+
+    cooldown_parser = subparsers.add_parser(
+        "cooldown",
+        help="Branch a non-mutating WSD cooldown from a saved stable checkpoint.",
+    )
+    cooldown_parser.add_argument(
+        "--from-ckpt",
+        required=True,
+        help="Path to a stable WSD checkpoint (.pt).",
+    )
+    cooldown_parser.add_argument(
+        "--out-ckpt",
+        required=True,
+        help="Destination checkpoint path (must differ from --from-ckpt).",
+    )
+    cooldown_parser.add_argument("--data-dir", default=None)
+    cooldown_parser.add_argument("--labse-table", default=None)
+    cooldown_parser.add_argument("--mock-labse", action="store_true")
+    cooldown_parser.add_argument("--cooldown-sents", type=int, default=None)
+    cooldown_parser.add_argument("--cooldown-steps", type=int, default=None)
+    cooldown_parser.add_argument(
+        "--decay-style",
+        choices=("linear", "1-sqrt", "cosine"),
+        default="1-sqrt",
+    )
+    cooldown_parser.add_argument("--min-lr-ratio", type=float, default=0.08)
+    cooldown_parser.add_argument("--batch-size", type=int, default=64)
+    cooldown_parser.add_argument("--mask-prob", type=float, default=0.15)
+    cooldown_parser.add_argument("--context-noise-prob", type=float, default=0.0)
+    cooldown_parser.add_argument("--z-loss-weight", type=float, default=0.0)
+    cooldown_parser.add_argument("--k-neg", type=int, default=4096)
+    cooldown_parser.add_argument("--grad-clip", type=float, default=1.0)
+    cooldown_parser.add_argument("--w-root", type=float, default=1.0)
+    cooldown_parser.add_argument("--w-upos", type=float, default=1.0)
+    cooldown_parser.add_argument("--w-ufeat", type=float, default=1.0)
+    cooldown_parser.add_argument("--mask-inactive-ufeat", action="store_true")
+    cooldown_parser.add_argument("--ufeat-norm", choices=("mean", "sum"), default="mean")
+    cooldown_parser.add_argument("--log-every", type=int, default=50)
+    cooldown_parser.add_argument("--compile", action="store_true")
+    cooldown_parser.add_argument("--inductor-cache-dir", default=None)
+    cooldown_parser.add_argument("--device", default=None)
+
+    finetune_parser = subparsers.add_parser(
+        "finetune",
+        help="Fine-tune a target-language enhancer from scratch, semantic init, or base.",
+    )
+    finetune_parser.add_argument("--lang", required=True, help="Target language code.")
+    finetune_parser.add_argument(
+        "--data-bundle",
+        required=True,
+        help="Path to PyTorch data bundle (.pt) with train/select/vocab tensors.",
+    )
+    finetune_parser.add_argument(
+        "--arm",
+        choices=("scratch", "sem_init_only", "pretrained"),
+        default="pretrained",
+    )
+    finetune_parser.add_argument("--seed", type=int, default=42)
+    finetune_parser.add_argument("--pretrained-ckpt", default=None)
+    finetune_parser.add_argument("--epochs", type=int, default=10)
+    finetune_parser.add_argument("--batch-size", type=int, default=64)
+    finetune_parser.add_argument("--lr", type=float, default=1e-3)
+    finetune_parser.add_argument("--backbone-lr", type=float, default=None)
+    finetune_parser.add_argument("--weight-decay", type=float, default=0.01)
+    finetune_parser.add_argument("--freeze-unseen", action="store_true")
+    finetune_parser.add_argument("--root-anchor-lambda", type=float, default=0.0)
+    finetune_parser.add_argument("--root-anchor-tau", type=float, default=5.0)
+    finetune_parser.add_argument("--morph-anchor-weight", type=float, default=0.0)
+    finetune_parser.add_argument("--lp-ft-warmup-epochs", type=int, default=0)
+    finetune_parser.add_argument("--leipzig-seed", action="store_true")
+    finetune_parser.add_argument("--leipzig-overlay", action="store_true")
+    finetune_parser.add_argument("--min-ufeat-count", type=int, default=100)
+    finetune_parser.add_argument("--affix-compose", default=None)
+    finetune_parser.add_argument("--overwrite-gloss-seeds", action="store_true")
+    finetune_parser.add_argument("--eval-every", type=int, default=5)
+    finetune_parser.add_argument("--export-pgmlm1", default=None)
+    finetune_parser.add_argument("--grammar-hash", default=None)
+    finetune_parser.add_argument("--vocab-hash", default=None)
+    finetune_parser.add_argument("--out-jsonl", default=None)
+    finetune_parser.add_argument("--compile", action="store_true")
+    finetune_parser.add_argument("--device", default=None)
+
+    eval_parser = subparsers.add_parser(
+        "eval",
+        help="Torch-free Paper 1 evaluation and reporting utilities.",
+    )
+    eval_sub = eval_parser.add_subparsers(dest="eval_command")
+
+    eval_pareto_parser = eval_sub.add_parser(
+        "pareto",
+        help="Format Paper 1 Pareto rows JSON as a GitHub-Flavored Markdown table.",
+    )
+    eval_pareto_parser.add_argument(
+        "--in-json",
+        required=True,
+        help="Path to JSON file containing a list of row objects or {\"rows\": [...]}.",
+    )
+    eval_pareto_parser.add_argument(
+        "--out-md",
+        default=None,
+        help="Optional path to write Markdown table (prints to stdout when omitted).",
+    )
+
+    eval_blimp_parser = eval_sub.add_parser(
+        "blimp",
+        help="Evaluate minimal pairs from precomputed (sum_logp, n_words) JSONL scores.",
+    )
+    eval_blimp_parser.add_argument(
+        "--pairs",
+        required=True,
+        help="Path to minimal-pair file (.jsonl or .tsv).",
+    )
+    eval_blimp_parser.add_argument(
+        "--scores",
+        required=True,
+        help="Path to JSONL scores with keys sentence (or text), sum_logp, n_words.",
+    )
+    eval_blimp_parser.add_argument(
+        "--format",
+        choices=("auto", "jsonl", "tsv"),
+        default="auto",
+        help="Input minimal-pair file format (default: auto).",
+    )
+    eval_blimp_parser.add_argument(
+        "--tie-policy",
+        choices=("half", "strict"),
+        default="half",
+        help="Tie-breaking policy for equal PLL scores (default: half).",
+    )
+    eval_blimp_parser.add_argument(
+        "--out-json",
+        default=None,
+        help="Optional path to write JSON metrics (prints to stdout when omitted).",
+    )
+
     return parser
 
 
@@ -911,6 +1431,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_pull_base(args)
     if args.command == "export-base":
         return _cmd_export_base(args)
+    if args.command == "pretrain":
+        return _cmd_pretrain(args)
+    if args.command == "cooldown":
+        return _cmd_cooldown(args)
+    if args.command == "finetune":
+        return _cmd_finetune(args)
+    if args.command == "eval":
+        if args.eval_command == "pareto":
+            return _cmd_eval_pareto(args)
+        if args.eval_command == "blimp":
+            return _cmd_eval_blimp(args)
+        parser.parse_args(["eval", "--help"])
+        return 0
     parser.print_help()
     return 0
 
