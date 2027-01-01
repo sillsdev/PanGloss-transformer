@@ -14,7 +14,6 @@ from typing import Any
 
 import numpy as np
 import pytest
-import torch
 
 from pangloss_transformer import cli
 from pangloss_transformer.export.base_bundle import (
@@ -49,6 +48,7 @@ def _sample_counts() -> dict[str, np.ndarray]:
 def _sample_ckpt_dict(*, with_torch: bool = False) -> dict[str, Any]:
     counts = _sample_counts()
     if with_torch:
+        torch = pytest.importorskip("torch")
         state: dict[str, Any] = {
             "tok_emb.weight": torch.randn(8, 16, dtype=torch.bfloat16),
             "norm.scale": torch.ones(16, dtype=torch.float32),
@@ -193,6 +193,7 @@ def test_export_and_load_base_bundle_roundtrip_strips_delta_root(tmp_path: Path)
 
 
 def test_export_base_bundle_from_pt_checkpoint_and_cli(tmp_path: Path) -> None:
+    torch = pytest.importorskip("torch")
     ckpt_path = tmp_path / "stage2.pt"
     ckpt = _sample_ckpt_dict(with_torch=True)
     torch.save(ckpt, str(ckpt_path))
@@ -633,6 +634,16 @@ def test_export_base_bundle_rejects_fp16_overflow(tmp_path: Path) -> None:
     _, state_f32, _ = load_base_bundle(tmp_path / "np_f32_ok")
     assert float(state_f32["tok_emb.weight"][0, 0]) == 70000.0
 
+    # Pre-existing inf is not misreported as a newly created overflow.
+    inf_ckpt = _sample_ckpt_dict(with_torch=False)
+    inf_ckpt["model_state"]["norm.scale"][0] = np.inf
+    export_base_bundle(inf_ckpt, tmp_path / "np_existing_inf", dtype="fp16")
+    _, inf_state, _ = load_base_bundle(tmp_path / "np_existing_inf")
+    assert np.isinf(inf_state["norm.scale"][0])
+
+
+def test_fp16_overflow_rejected_torch(tmp_path: Path) -> None:
+    pytest.importorskip("torch")
     # PyTorch float32 and bfloat16 overflow rejected.
     t_ckpt = _sample_ckpt_dict(with_torch=True)
     t_ckpt["model_state"]["norm.scale"][0] = 70000.0
@@ -643,10 +654,3 @@ def test_export_base_bundle_rejects_fp16_overflow(tmp_path: Path) -> None:
     bf16_ckpt["model_state"]["tok_emb.weight"][0, 0] = 70000.0
     with pytest.raises(ValueError, match="fp16 cast overflowed"):
         export_base_bundle(bf16_ckpt, tmp_path / "t_bf16_ovf", dtype="fp16")
-
-    # Pre-existing inf is not misreported as a newly created overflow.
-    inf_ckpt = _sample_ckpt_dict(with_torch=False)
-    inf_ckpt["model_state"]["norm.scale"][0] = np.inf
-    export_base_bundle(inf_ckpt, tmp_path / "np_existing_inf", dtype="fp16")
-    _, inf_state, _ = load_base_bundle(tmp_path / "np_existing_inf")
-    assert np.isinf(inf_state["norm.scale"][0])
