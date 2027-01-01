@@ -74,8 +74,9 @@ you only want single files without a manifest, pass `--out swh_base.i8.pgmlm1`
 ## 3. Attach the enhancer to the `.pgpack`
 
 Attach both sections with `pangloss pack`. Passing an existing `.pgpack` repacks
-in roughly 1 to 4 seconds while inheriting the existing `SCRN` section and
-verifying both `semanticHash` and `vocab_hash` before writing the output file:
+in roughly 1 to 4 seconds while inheriting the existing `SCRN` section. It
+verifies `semanticHash` and `vocab_hash` on `MLM1` and validates `MLV1` as v1
+JSON before writing the output file:
 
 ```bash
 pangloss pack in.pgpack -o out.pgpack \

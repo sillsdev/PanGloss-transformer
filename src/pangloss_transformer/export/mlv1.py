@@ -120,15 +120,23 @@ def _validate_id_map(
                 raise ValueError(f"{name}[{tok!r}] must be {expected_id}, got {mapping[tok]}")
 
     if expected_len is not None:
-        if len(mapping) != expected_len:
-            raise ValueError(
-                f"{name} length {len(mapping)} does not match PGMLM1Config expected {expected_len}"
-            )
-        for key, val in mapping.items():
-            if val >= expected_len:
+        is_special_only_zero = (
+            allow_empty_without_specials
+            and expected_len == 0
+            and len(mapping) <= len(expected_specials)
+            and all(k in expected_specials for k in mapping)
+        )
+        if not is_special_only_zero:
+            if len(mapping) != expected_len:
                 raise ValueError(
-                    f"{name}[{key!r}] id {val} is out of bounds for length {expected_len}"
+                    f"{name} length {len(mapping)} does not match "
+                    f"PGMLM1Config expected {expected_len}"
                 )
+            for key, val in mapping.items():
+                if val >= expected_len:
+                    raise ValueError(
+                        f"{name}[{key!r}] id {val} is out of bounds for length {expected_len}"
+                    )
 
 
 def validate_mlv1_json(

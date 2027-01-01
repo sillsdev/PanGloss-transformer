@@ -28,6 +28,7 @@ from pangloss_transformer.export.mlv1 import (
 from pangloss_transformer.export.pgmlm1 import (
     ZERO_HASH,
     PGMLM1Config,
+    build_pgmlm1_config,
     parse_pgmlm1,
     read_pgpack_grammar_hash,
     restamp_pgmlm1_grammar_hash,
@@ -257,6 +258,33 @@ def test_mlv1_validation_rejects_invalid_payloads() -> None:
     with pytest.raises(ValueError, match="root_to_id length"):
         validate_mlv1_json(good, config=bad_len_cfg)
 
+    no_aff_cfg = PGMLM1Config(
+        d_model=cfg.d_model,
+        n_layers=cfg.n_layers,
+        n_heads=cfg.n_heads,
+        d_ff=cfg.d_ff,
+        max_seq_len=cfg.max_seq_len,
+        n_roots=cfg.n_roots,
+        n_pos=cfg.n_pos,
+        n_root_pos=0,
+        n_morph=0,
+        n_slot=0,
+        n_ord=0,
+        n_excl_logits=0,
+        n_rep=0,
+    )
+    validate_mlv1_json(dict(good, morph_to_id={}, slot_to_id={}), config=no_aff_cfg)
+    validate_mlv1_json(
+        dict(
+            good,
+            morph_to_id={"<PAD>": 0, "<UNK>": 1},
+            slot_to_id={"<PAD>": 0, "<UNK>": 1},
+        ),
+        config=no_aff_cfg,
+    )
+    with pytest.raises(ValueError, match="morph_to_id length"):
+        validate_mlv1_json(good, config=no_aff_cfg)
+
 
 # ---------------------------------------------------------------------------
 # .pgpack v2 META.semanticHash reader
@@ -283,6 +311,68 @@ def test_read_pgpack_grammar_hash_plain_and_gzip(tmp_path: Path) -> None:
     assert read_pgpack_grammar_hash(gz_path) == bytes.fromhex(sem_hex)
 
 
+def _encode_guid_ref(slot: int) -> bytes:
+    return bytes([0x01, (slot >> 14) & 0x7F, (slot >> 7) & 0x7F, slot & 0x7F])
+
+
+def _make_pggr_pggt_pair(
+    guids: list[bytes], meta_parts: list[bytes]
+) -> tuple[bytes, bytes]:
+    runt = bytearray(b"PGGT")
+    runt.extend(struct.pack("<II", 2, len(guids)))
+    for g in guids:
+        runt.extend(g)
+    runt.extend(b"{}")
+
+    meta = bytearray(b"PGGR")
+    meta.extend(struct.pack("<I", 2))
+    for part in meta_parts:
+        meta.extend(part)
+    return bytes(runt), bytes(meta)
+
+
+def test_read_pgpack_grammar_hash_pggr_pggt_plain_and_gzip(tmp_path: Path) -> None:
+    sem_hex = hashlib.sha256(b"demo-pggr-grammar").hexdigest()
+    # Cover slots 1, 0x22 ('"'), 0x5c ('\\'), and 16513 (0x01 byte inside index).
+    max_slot = 16513
+    guids = [uuid.UUID(int=i).bytes for i in range(max_slot + 1)]
+    for slot in (1, 0x22, 0x5C, 16513):
+        gid_text = str(uuid.UUID(int=slot)).encode("ascii")
+        meta_parts = [
+            b'{"metadataVersion":1,"grammarId":"pg1:demo","ref":"',
+            _encode_guid_ref(slot),
+            b'","semanticHash":"',
+            sem_hex.encode("ascii"),
+            b'","senseGlosses":{"',
+            _encode_guid_ref(0x22),
+            b'":"',
+            gid_text,
+            b'"}}',
+        ]
+        runt_raw, meta_raw = _make_pggr_pggt_pair(guids, meta_parts)
+
+        plain_path = tmp_path / f"pggr_plain_{slot}.pgpack"
+        plain_path.write_bytes(
+            _make_pgpack_v2(
+                [(b"MNFT", 0, b"{}"), (b"RUNT", 0, runt_raw), (b"META", 0, meta_raw)]
+            )
+        )
+        assert read_pgpack_grammar_hash(plain_path) == bytes.fromhex(sem_hex)
+
+        if slot in (0x22, 0x5C, 16513):
+            gz_path = tmp_path / f"pggr_gz_{slot}.pgpack"
+            gz_path.write_bytes(
+                _make_pgpack_v2(
+                    [
+                        (b"MNFT", 0, b"{}"),
+                        (b"RUNT", 1, gzip.compress(runt_raw)),
+                        (b"META", 1, gzip.compress(meta_raw)),
+                    ]
+                )
+            )
+            assert read_pgpack_grammar_hash(gz_path) == bytes.fromhex(sem_hex)
+
+
 def test_read_pgpack_grammar_hash_rejects_bad_inputs(tmp_path: Path) -> None:
     sem_hex = hashlib.sha256(b"demo-grammar").hexdigest()
     good_meta = json.dumps({"semanticHash": sem_hex}).encode("utf-8")
@@ -296,6 +386,20 @@ def test_read_pgpack_grammar_hash_rejects_bad_inputs(tmp_path: Path) -> None:
     bad_ver.write_bytes(_make_pgpack_v2([(b"MNFT", 0, b"{}")], version=1))
     with pytest.raises(ValueError, match="unsupported .pgpack version"):
         read_pgpack_grammar_hash(bad_ver)
+
+    mnft_not_first = tmp_path / "mnft_not_first.pgpack"
+    mnft_not_first.write_bytes(
+        _make_pgpack_v2([(b"META", 0, good_meta), (b"MNFT", 0, b"{}")])
+    )
+    with pytest.raises(ValueError, match="MNFT must be the first"):
+        read_pgpack_grammar_hash(mnft_not_first)
+
+    dup_tag = tmp_path / "dup_tag.pgpack"
+    dup_tag.write_bytes(
+        _make_pgpack_v2([(b"MNFT", 0, b"{}"), (b"RUNT", 0, b"{}"), (b"RUNT", 0, b"{}")])
+    )
+    with pytest.raises(ValueError, match="duplicate RUNT section"):
+        read_pgpack_grammar_hash(dup_tag)
 
     bad_digest = tmp_path / "bad_digest.pgpack"
     bad_digest.write_bytes(
@@ -323,6 +427,40 @@ def test_read_pgpack_grammar_hash_rejects_bad_inputs(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="valid 64-hex"):
         read_pgpack_grammar_hash(malformed_hash)
 
+    # PGGR negative cases: missing RUNT, non-PGGT RUNT, out-of-range slot, bad PGGR version.
+    pggr_meta = b"PGGR" + struct.pack("<I", 2) + b'{"ref":"' + _encode_guid_ref(0) + b'"}'
+    pggr_no_runt = tmp_path / "pggr_no_runt.pgpack"
+    pggr_no_runt.write_bytes(_make_pgpack_v2([(b"MNFT", 0, b"{}"), (b"META", 0, pggr_meta)]))
+    with pytest.raises(ValueError, match="GUID table RUNT lacks"):
+        read_pgpack_grammar_hash(pggr_no_runt)
+
+    pggr_plain_runt = tmp_path / "pggr_plain_runt.pgpack"
+    pggr_plain_runt.write_bytes(
+        _make_pgpack_v2([(b"MNFT", 0, b"{}"), (b"RUNT", 0, b"{}"), (b"META", 0, pggr_meta)])
+    )
+    with pytest.raises(ValueError, match="GUID table RUNT lacks"):
+        read_pgpack_grammar_hash(pggr_plain_runt)
+
+    oob_runt, oob_meta = _make_pggr_pggt_pair(
+        [uuid.UUID(int=1).bytes], [b'{"ref":"', _encode_guid_ref(5), b'"}']
+    )
+    pggr_oob = tmp_path / "pggr_oob.pgpack"
+    pggr_oob.write_bytes(
+        _make_pgpack_v2([(b"MNFT", 0, b"{}"), (b"RUNT", 0, oob_runt), (b"META", 0, oob_meta)])
+    )
+    with pytest.raises(ValueError, match="outside the RUNT GUID table"):
+        read_pgpack_grammar_hash(pggr_oob)
+
+    bad_pggr_ver = b"PGGR" + struct.pack("<I", 3) + b"{}"
+    pggr_ver_path = tmp_path / "pggr_bad_ver.pgpack"
+    pggr_ver_path.write_bytes(
+        _make_pgpack_v2(
+            [(b"MNFT", 0, b"{}"), (b"RUNT", 0, oob_runt), (b"META", 0, bad_pggr_ver)]
+        )
+    )
+    with pytest.raises(ValueError, match="unsupported PGGR version"):
+        read_pgpack_grammar_hash(pggr_ver_path)
+
 
 # ---------------------------------------------------------------------------
 # PGMLM1 restamping
@@ -345,6 +483,25 @@ def test_restamp_pgmlm1_grammar_hash_roundtrip_and_validation(tmp_path: Path) ->
     assert arch.vocab_hash == vh
     assert set(arch.tensors.keys()) == set(parse_pgmlm1(src.read_bytes()).tensors.keys())
 
+    # Atomic in-place restamp (src == dst)
+    h3 = hashlib.sha256(b"g3").digest()
+    restamp_pgmlm1_grammar_hash(dst, dst, h3)
+    assert parse_pgmlm1(dst.read_bytes()).grammar_hash == h3
+
+    # Rejects syntactically valid PGMLM1 missing required tensors
+    incomplete = tmp_path / "incomplete.pgmlm1"
+    incomplete.write_bytes(
+        serialize_pgmlm1(
+            cfg,
+            {"emb.root": np.zeros((cfg.n_roots, cfg.d_model), dtype=np.float32)},
+            dtype="f32",
+            grammar_hash=h1,
+            vocab_hash=vh,
+        )
+    )
+    with pytest.raises(ValueError, match="missing required tensor"):
+        restamp_pgmlm1_grammar_hash(incomplete, dst, h2)
+
     # Rejects bad hash string and corrupt source archive
     with pytest.raises(ValueError, match="valid 64-hex"):
         restamp_pgmlm1_grammar_hash(src, dst, "short")
@@ -353,6 +510,25 @@ def test_restamp_pgmlm1_grammar_hash_roundtrip_and_validation(tmp_path: Path) ->
     corrupt.write_bytes(b"NOT_A_PGMLM1_FILE" * 8)
     with pytest.raises(ValueError, match="invalid PGMLM1 magic"):
         restamp_pgmlm1_grammar_hash(corrupt, dst, h2)
+
+
+def test_build_pgmlm1_config_accepts_dict_vocab() -> None:
+    vocab, cfg = _sample_vocab_and_config()
+    vocab_dict = export_mlv1_json(vocab)
+    raw = _make_minimal_pgmlm1(cfg, dtype="f32")
+    tensors = {k: v.to_f32() for k, v in parse_pgmlm1(raw).tensors.items()}
+    cfg_dict = {
+        "d_model": cfg.d_model,
+        "n_layers": cfg.n_layers,
+        "n_heads": cfg.n_heads,
+        "d_ff": cfg.d_ff,
+        "max_seq_len": cfg.max_seq_len,
+    }
+    derived = build_pgmlm1_config(cfg_dict, tensors, vocab_dict)
+    assert derived.n_roots == vocab.n_roots
+    assert derived.n_pos == vocab.n_pos
+    assert derived.n_morph == vocab.n_morphs
+    assert derived.n_slot == vocab.n_slots
 
 
 # ---------------------------------------------------------------------------
@@ -403,6 +579,19 @@ def test_export_cli_help_and_restamp_without_torch(tmp_path: Path) -> None:
     )
     assert proc_rs.returncode == 0, proc_rs.stderr
     assert parse_pgmlm1(dst.read_bytes()).grammar_hash == bytes.fromhex(h_new)
+
+    # Incompatible flags with --restamp are rejected instead of silently ignored
+    for extra in (
+        ["--vocab-hash", h_new],
+        ["--use-ema"],
+        ["--lang", "swh"],
+        ["--variant", "base"],
+        ["--dtype", "i8"],
+    ):
+        rc = cli.main(
+            ["export", "--restamp", str(src), "--pgpack", str(pack), "--out", str(dst), *extra]
+        )
+        assert rc == 2, f"expected rc=2 for --restamp with {extra}"
 
 
 # ---------------------------------------------------------------------------
@@ -476,6 +665,37 @@ def test_export_cli_ckpt_out_dir_bundle(tmp_path: Path, capsys: pytest.CaptureFi
     assert manifest["mlmBytes"] == mlm_file.stat().st_size
     assert manifest["mlvBytes"] == mlv_file.stat().st_size
     assert manifest["modelVersion"] == "0.1.0"
+
+    # Also verify dict-formatted ckpt["vocab"] works end-to-end
+    dict_ckpt = tmp_path / "swh_dict.pt"
+    torch.save(
+        {
+            "cfg": vars(cfg),
+            "state_dict": net.state_dict(),
+            "vocab": export_mlv1_json(vocab),
+        },
+        dict_ckpt,
+    )
+    dict_out = tmp_path / "release_dict"
+    rc_dict = cli.main(
+        [
+            "export",
+            "--ckpt",
+            str(dict_ckpt),
+            "--pgpack",
+            str(pack_path),
+            "--vocab-hash",
+            vocab_hex,
+            "--lang",
+            "swh",
+            "--out-dir",
+            str(dict_out),
+        ]
+    )
+    assert rc_dict == 0
+    _ = capsys.readouterr()
+    assert (dict_out / "swh_base.i8.pgmlm1").is_file()
+    assert (dict_out / "swh_base.mlv1.json").is_file()
 
 
 # ---------------------------------------------------------------------------

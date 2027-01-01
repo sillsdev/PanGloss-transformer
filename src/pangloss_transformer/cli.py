@@ -204,8 +204,23 @@ def _cmd_export(args: argparse.Namespace) -> int:
             raise ValueError("specify either --pgpack <file.pgpack> or --grammar-hash <64-hex>")
 
         if args.restamp:
-            if args.mlv1_out or args.vocab:
-                raise ValueError("--mlv1-out and --vocab cannot be used with --restamp")
+            bad_flags = [
+                flag
+                for flag, val in (
+                    ("--mlv1-out", args.mlv1_out),
+                    ("--vocab", args.vocab),
+                    ("--vocab-hash", args.vocab_hash),
+                    ("--use-ema", args.use_ema),
+                    ("--lang", args.lang),
+                    ("--variant", args.variant),
+                    ("--dtype", args.dtype),
+                )
+                if val
+            ]
+            if bad_flags:
+                raise ValueError(
+                    f"incompatible flag(s) with --restamp: {', '.join(bad_flags)}"
+                )
             if args.out_dir:
                 raise ValueError("--out-dir cannot be used with --restamp; pass --out instead")
             dst_path = Path(args.out)
@@ -216,14 +231,16 @@ def _cmd_export(args: argparse.Namespace) -> int:
             )
             return 0
 
+        eff_dtype = args.dtype or "i8"
+        eff_variant = args.variant or "base"
         vocab_hash = resolve_vocab_hash(args.vocab_hash) if args.vocab_hash else ZERO_HASH
         mlm_out, mlv1_out, manifest_out = _resolve_export_paths(
             args.out,
             args.out_dir,
             args.mlv1_out,
             lang=args.lang,
-            variant=args.variant,
-            dtype=args.dtype,
+            variant=eff_variant,
+            dtype=eff_dtype,
         )
 
         import torch
@@ -249,7 +266,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
             raise ValueError("--mlv1-out requested, but checkpoint has no vocab and --vocab unset")
 
         tensors = extract_pgmlm1_tensors(sd, cfg)
-        config = build_pgmlm1_config(cfg, tensors, ckpt.get("vocab"))
+        config = build_pgmlm1_config(cfg, tensors, vocab_obj)
 
         mlv1_payload: dict | None = None
         if vocab_obj is not None:
@@ -259,7 +276,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         blob = serialize_pgmlm1(
             config,
             tensors,
-            dtype=args.dtype,
+            dtype=eff_dtype,
             grammar_hash=grammar_hash,
             vocab_hash=vocab_hash,
         )
@@ -286,7 +303,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
         if manifest_out is not None:
             manifest_data = {
                 "lang": args.lang.strip(),
-                "variant": args.variant,
+                "variant": eff_variant,
                 "semanticHash": grammar_hash.hex(),
                 "vocabHash": vocab_hash.hex(),
                 "mlmFile": mlm_out.name,
@@ -304,7 +321,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
 
         summary = {
             "bytes": len(blob),
-            "dtype": args.dtype,
+            "dtype": eff_dtype,
             "n_tensors": len(tensors),
             "d_model": config.d_model,
             "n_layers": config.n_layers,
@@ -645,13 +662,13 @@ def build_parser() -> argparse.ArgumentParser:
     export_parser.add_argument(
         "--variant",
         choices=("base", "large"),
-        default="base",
+        default=None,
         help="Model variant label used with --out-dir (default: base).",
     )
     export_parser.add_argument(
         "--dtype",
         choices=("i8", "f32"),
-        default="i8",
+        default=None,
         help="Weight quantization format for --ckpt export (default: i8).",
     )
     hash_group = export_parser.add_mutually_exclusive_group(required=True)

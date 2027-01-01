@@ -23,11 +23,13 @@ from __future__ import annotations
 import argparse
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
 import struct
 import sys
+import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -73,7 +75,18 @@ _PGPACK_HEADER_PREFIX_LEN = 16  # magic[8] + version u32 + section_count u32
 _PGPACK_DIR_ENTRY_LEN = 24  # tag[4] + flags u32 + offset u64 + len u64
 _PGPACK_DIGEST_LEN = 32
 _PGPACK_FLAG_GZIP = 1 << 0
+_PGPACK_TAG_MNFT = b"MNFT"
+_PGPACK_TAG_RUNT = b"RUNT"
 _PGPACK_TAG_META = b"META"
+_PGPACK_MAX_META_UNPACKED_BYTES = 64 * 1024 * 1024
+_PGPACK_MAX_RUNT_TABLE_GUIDS = 1 << 21
+_PGPACK_GUID_LEN = 16
+_PGPACK_GUID_TEXT_LEN = 36
+_PGPACK_PGGT_MAGIC = b"PGGT"
+_PGPACK_PGGR_MAGIC = b"PGGR"
+_PGPACK_GUID_FORMAT_VERSION = 2
+_PGPACK_GUID_MARK = 0x01
+_PGPACK_GUID_REF_LEN = 4
 
 # Byte offset of grammar_hash within PGMLM1 v1 header: magic[6] + version u16.
 _PGMLM1_GRAMMAR_HASH_OFFSET = 8
@@ -283,11 +296,125 @@ def resolve_vocab_hash(digest: str) -> bytes:
     return decoded
 
 
+def _decompress_gzip_bounded(raw: bytes, max_bytes: int, label: str) -> bytes:
+    """Decompress gzip bytes enforcing an upper bound on unpacked length."""
+    try:
+        with gzip.GzipFile(fileobj=io.BytesIO(raw), mode="rb") as gz:
+            data = gz.read(max_bytes + 1)
+    except OSError as exc:
+        raise ValueError(f"corrupt gzip {label} section: {exc}") from exc
+    if len(data) > max_bytes:
+        raise ValueError(f"unpacked {label} section exceeds {max_bytes} bytes")
+    return data
+
+
+def _read_pggt_table(raw_runt: bytes, flags: int) -> bytes:
+    """Read the raw 16-byte-per-entry GUID table from a ``PGGT`` v2 ``RUNT`` section."""
+    if flags & ~_PGPACK_FLAG_GZIP:
+        raise ValueError(f"unsupported RUNT section flags: {flags:#x}")
+    if flags & _PGPACK_FLAG_GZIP:
+        try:
+            with gzip.GzipFile(fileobj=io.BytesIO(raw_runt), mode="rb") as gz:
+                header = gz.read(12)
+                if len(header) < 4 or header[:4] != _PGPACK_PGGT_MAGIC:
+                    raise ValueError("META refers to a GUID table RUNT lacks")
+                if len(header) < 12:
+                    raise ValueError("truncated PGGT header in RUNT section")
+                version, count = struct.unpack_from("<II", header, 4)
+                if version != _PGPACK_GUID_FORMAT_VERSION:
+                    raise ValueError(
+                        f"unsupported PGGT version {version}: "
+                        f"expected {_PGPACK_GUID_FORMAT_VERSION}"
+                    )
+                if count > _PGPACK_MAX_RUNT_TABLE_GUIDS:
+                    raise ValueError(
+                        f"PGGT GUID table holds {count} entries, "
+                        f"more than {_PGPACK_MAX_RUNT_TABLE_GUIDS}"
+                    )
+                table_len = count * _PGPACK_GUID_LEN
+                table = gz.read(table_len)
+                if len(table) != table_len:
+                    raise ValueError("truncated PGGT GUID table in RUNT section")
+                return table
+        except OSError as exc:
+            raise ValueError(f"corrupt gzip RUNT section: {exc}") from exc
+
+    if len(raw_runt) < 4 or raw_runt[:4] != _PGPACK_PGGT_MAGIC:
+        raise ValueError("META refers to a GUID table RUNT lacks")
+    if len(raw_runt) < 12:
+        raise ValueError("truncated PGGT header in RUNT section")
+    version, count = struct.unpack_from("<II", raw_runt, 4)
+    if version != _PGPACK_GUID_FORMAT_VERSION:
+        raise ValueError(
+            f"unsupported PGGT version {version}: expected {_PGPACK_GUID_FORMAT_VERSION}"
+        )
+    if count > _PGPACK_MAX_RUNT_TABLE_GUIDS:
+        raise ValueError(
+            f"PGGT GUID table holds {count} entries, more than {_PGPACK_MAX_RUNT_TABLE_GUIDS}"
+        )
+    table_len = count * _PGPACK_GUID_LEN
+    if 12 + table_len > len(raw_runt):
+        raise ValueError("truncated PGGT GUID table in RUNT section")
+    return raw_runt[12 : 12 + table_len]
+
+
+def _format_guid_bytes(guid: bytes) -> bytes:
+    h = guid.hex()
+    return f"{h[0:8]}-{h[8:12]}-{h[12:16]}-{h[16:20]}-{h[20:32]}".encode("ascii")
+
+
+def _expand_pggr_metadata(raw_meta: bytes, table: bytes, max_bytes: int) -> bytes:
+    """Expand ``PGGR`` v2 ``[0x01, high, mid, lo]`` GUID references into lowercase UUID text."""
+    if len(raw_meta) < 8:
+        raise ValueError("truncated PGGR header in META section")
+    (version,) = struct.unpack_from("<I", raw_meta, 4)
+    if version != _PGPACK_GUID_FORMAT_VERSION:
+        raise ValueError(
+            f"unsupported PGGR version {version}: expected {_PGPACK_GUID_FORMAT_VERSION}"
+        )
+    body = raw_meta[8:]
+    n_guids = len(table) // _PGPACK_GUID_LEN
+    out = bytearray()
+    at = 0
+    body_len = len(body)
+    while at < body_len:
+        mark = body.find(_PGPACK_GUID_MARK, at)
+        if mark < 0:
+            chunk_len = body_len - at
+            if len(out) + chunk_len > max_bytes:
+                raise ValueError(f"expanded META payload exceeds {max_bytes} bytes")
+            out.extend(body[at:])
+            break
+        if mark > at:
+            chunk_len = mark - at
+            if len(out) + chunk_len > max_bytes:
+                raise ValueError(f"expanded META payload exceeds {max_bytes} bytes")
+            out.extend(body[at:mark])
+        if mark + _PGPACK_GUID_REF_LEN > body_len:
+            raise ValueError("truncated GUID reference in META section")
+        high = body[mark + 1]
+        mid = body[mark + 2]
+        low = body[mark + 3]
+        if (high | mid | low) & 0x80:
+            raise ValueError("malformed GUID reference in META section")
+        slot = (high << 14) | (mid << 7) | low
+        if slot >= n_guids:
+            raise ValueError(f"GUID reference {slot} is outside the RUNT GUID table")
+        if len(out) + _PGPACK_GUID_TEXT_LEN > max_bytes:
+            raise ValueError(f"expanded META payload exceeds {max_bytes} bytes")
+        start = slot * _PGPACK_GUID_LEN
+        out.extend(_format_guid_bytes(table[start : start + _PGPACK_GUID_LEN]))
+        at = mark + _PGPACK_GUID_REF_LEN
+    return bytes(out)
+
+
 def read_pgpack_grammar_hash(pgpack_path: Path | str) -> bytes:
     """Read the 32-byte ``META.semanticHash`` directly from a ``.pgpack`` v2 file.
 
     Uses pure Python with zero Rust or PyTorch dependencies and matches the
     container v2 layout in ``sillsdev/PanGloss`` (``pg-pack/src/format/v2.rs``).
+    Supports both direct UTF-8 JSON ``META`` sections and ``PGGR``/``PGGT`` v2
+    interned-GUID sections (plain or gzip-compressed).
     """
     data = Path(pgpack_path).read_bytes()
     if len(data) < _PGPACK_HEADER_PREFIX_LEN + _PGPACK_DIGEST_LEN:
@@ -316,12 +443,18 @@ def read_pgpack_grammar_hash(pgpack_path: Path | str) -> bytes:
     if computed_digest != expected_digest:
         raise ValueError(".pgpack SHA-256 integrity digest mismatch")
 
-    meta_entry: tuple[int, int, int] | None = None
+    seen_tags: set[bytes] = set()
+    sections: dict[bytes, tuple[int, int, int]] = {}
     expected_offset = header_end
     for i in range(section_count):
         pos = _PGPACK_HEADER_PREFIX_LEN + i * _PGPACK_DIR_ENTRY_LEN
         tag = data[pos : pos + 4]
         flags, offset, length = struct.unpack_from("<IQQ", data, pos + 4)
+        if i == 0 and tag != _PGPACK_TAG_MNFT:
+            raise ValueError(f"MNFT must be the first .pgpack section, got {tag!r}")
+        if tag in seen_tags:
+            raise ValueError(f"duplicate {tag.decode('latin-1')} section in .pgpack")
+        seen_tags.add(tag)
         if offset != expected_offset:
             raise ValueError(
                 f"non-contiguous .pgpack section {tag!r}: expected offset {expected_offset}, "
@@ -330,16 +463,14 @@ def read_pgpack_grammar_hash(pgpack_path: Path | str) -> bytes:
         end = offset + length
         if end > payload_end:
             raise ValueError(f"truncated .pgpack section {tag!r}")
-        if tag == _PGPACK_TAG_META:
-            if meta_entry is not None:
-                raise ValueError("duplicate META section in .pgpack")
-            meta_entry = (flags, offset, end)
+        sections[tag] = (flags, offset, end)
         expected_offset = end
 
     if expected_offset != payload_end:
         raise ValueError(
             f"unexpected trailing bytes in .pgpack ({payload_end - expected_offset} bytes)"
         )
+    meta_entry = sections.get(_PGPACK_TAG_META)
     if meta_entry is None:
         raise ValueError(".pgpack is missing required META section")
 
@@ -348,10 +479,17 @@ def read_pgpack_grammar_hash(pgpack_path: Path | str) -> bytes:
         raise ValueError(f"unsupported META section flags: {flags:#x}")
     raw_meta = data[start:end]
     if flags & _PGPACK_FLAG_GZIP:
-        try:
-            raw_meta = gzip.decompress(raw_meta)
-        except OSError as exc:
-            raise ValueError(f"corrupt gzip META section: {exc}") from exc
+        raw_meta = _decompress_gzip_bounded(raw_meta, _PGPACK_MAX_META_UNPACKED_BYTES, "META")
+    elif len(raw_meta) > _PGPACK_MAX_META_UNPACKED_BYTES:
+        raise ValueError(f"META section exceeds {_PGPACK_MAX_META_UNPACKED_BYTES} bytes")
+
+    if raw_meta.startswith(_PGPACK_PGGR_MAGIC):
+        runt_entry = sections.get(_PGPACK_TAG_RUNT)
+        if runt_entry is None:
+            raise ValueError("META refers to a GUID table RUNT lacks")
+        r_flags, r_start, r_end = runt_entry
+        table = _read_pggt_table(data[r_start:r_end], r_flags)
+        raw_meta = _expand_pggr_metadata(raw_meta, table, _PGPACK_MAX_META_UNPACKED_BYTES)
 
     try:
         meta_obj = json.loads(raw_meta.decode("utf-8"))
@@ -379,8 +517,9 @@ def restamp_pgmlm1_grammar_hash(
 ) -> None:
     """Replace the 32-byte ``grammar_hash`` header field of a ``PGMLM1`` v1 file.
 
-    Validates magic, version, header, and tensor payload with
-    :func:`parse_pgmlm1` both before and after patching.
+    Validates magic, version, header, and required tensor records with
+    :func:`validate_pgmlm1` both before and after patching, and writes the
+    destination atomically via a temporary file and :func:`os.replace`.
     """
     if isinstance(grammar_hash, (bytes, bytearray, memoryview)):
         new_hash = bytes(grammar_hash)
@@ -402,7 +541,7 @@ def restamp_pgmlm1_grammar_hash(
         )
 
     raw = Path(src_path).read_bytes()
-    before = parse_pgmlm1(raw)
+    before = validate_pgmlm1(raw)
 
     patched = bytearray(raw)
     patched[
@@ -410,15 +549,25 @@ def restamp_pgmlm1_grammar_hash(
     ] = new_hash
     out_bytes = bytes(patched)
 
-    after = parse_pgmlm1(out_bytes)
-    if after.grammar_hash != new_hash:
-        raise ValueError("restamped PGMLM1 grammar_hash verification failed")
+    after = validate_pgmlm1(out_bytes, expected_grammar_hash=new_hash)
     if after.vocab_hash != before.vocab_hash:
         raise ValueError("restamp unexpectedly altered PGMLM1 vocab_hash")
 
     dest = Path(dst_path)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    dest.write_bytes(out_bytes)
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=f".{dest.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(out_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, dest)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def quantize_per_row_i8(arr: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -643,6 +792,23 @@ def extract_pgmlm1_tensors(
     return tensors
 
 
+def _vocab_dim(
+    vocab: Any,
+    attr_name: str,
+    map_key: str | None,
+    fallback: int,
+) -> int:
+    if vocab is None:
+        return fallback
+    if isinstance(vocab, Mapping):
+        if attr_name in vocab:
+            return int(vocab[attr_name])
+        if map_key is not None and map_key in vocab:
+            return len(vocab[map_key])
+        return fallback
+    return int(getattr(vocab, attr_name))
+
+
 def build_pgmlm1_config(
     cfg: Mapping[str, Any],
     tensors: Mapping[str, np.ndarray],
@@ -651,19 +817,19 @@ def build_pgmlm1_config(
     norm_eps: float = DEFAULT_NORM_EPS,
 ) -> PGMLM1Config:
     """Derive a validated ``PGMLM1Config`` from checkpoint config, vocab, and tensors."""
-    n_roots = int(vocab.n_roots) if vocab is not None else int(tensors["emb.root"].shape[0])
-    n_pos = int(vocab.n_pos) if vocab is not None else int(tensors["emb.pos"].shape[0])
+    n_roots = _vocab_dim(vocab, "n_roots", "root_to_id", int(tensors["emb.root"].shape[0]))
+    n_pos = _vocab_dim(vocab, "n_pos", "pos_to_id", int(tensors["emb.pos"].shape[0]))
     n_root_pos = int(tensors["emb.root_pos"].shape[0]) if "emb.root_pos" in tensors else 0
     if "emb.morph" in tensors:
-        n_morph = int(vocab.n_morphs) if vocab is not None else int(tensors["emb.morph"].shape[0])
-        n_slot = int(vocab.n_slots) if vocab is not None else int(tensors["emb.slot"].shape[0])
+        n_morph = _vocab_dim(vocab, "n_morphs", "morph_to_id", int(tensors["emb.morph"].shape[0]))
+        n_slot = _vocab_dim(vocab, "n_slots", "slot_to_id", int(tensors["emb.slot"].shape[0]))
         n_ord = int(tensors["emb.ord"].shape[0])
     else:
         n_morph = n_slot = n_ord = 0
-    n_excl_logits = (
-        int(vocab.n_excl_logits) if vocab is not None else int(tensors["head.excl_w"].shape[0])
+    n_excl_logits = _vocab_dim(
+        vocab, "n_excl_logits", None, int(tensors["head.excl_w"].shape[0])
     )
-    n_rep = int(vocab.n_rep) if vocab is not None else int(tensors["head.rep_w"].shape[0])
+    n_rep = _vocab_dim(vocab, "n_rep", None, int(tensors["head.rep_w"].shape[0]))
 
     config = PGMLM1Config(
         d_model=int(cfg["d_model"]),
