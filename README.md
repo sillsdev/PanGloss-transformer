@@ -31,8 +31,9 @@ Long-term work is ordered into three milestones (see [ADR 0005](docs/adr/0005-lo
    GitHub Releases and Hugging Face Hub (`models/registry.json`, zero Git LFS).
 2. **Morpheme-bundle translation vs fine-tuning NLLB-200 1.3B (`#7`, next):**
    evaluate factored `PanGloss-U v2` encoders paired with compact pretrained
-   English decoders head-to-head against fine-tuned NLLB-200 1.3B on FLORES-200
-   and NLLB-unseen languages once Goal 1's Stage 2 base ships.
+   English decoders head-to-head against NLLB-200 1.3B fine-tuned via
+   `machine.py` / `silnlp` on FLORES-200 and NLLB-unseen languages once Goal 1's
+   Stage 2 base ships.
 3. **Public arXiv papers and reproducible benchmarks (`#25`, ongoing):**
    publish Paper 1 on the 3 MB offline universal enhancer (speller lifts, blind
    reading disambiguation, MultiBLiMP/BabyLM against size-matched BPE, and honest

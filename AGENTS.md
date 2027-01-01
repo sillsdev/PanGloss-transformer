@@ -23,8 +23,9 @@ Work and prioritize in strict order unless the maintainer explicitly reorders:
    `models/registry.json` (`pg-transformer pull-base`), never Git LFS (`#23`).
 2. **Goal 2 (Next): Morpheme-bundle translation head-to-head vs fine-tuning NLLB-200 1.3B (`#7`).**
    Compare factored `PanGloss-U v2` encoders + compact pretrained English decoders
-   against 3-seed fine-tuned NLLB-200 1.3B on FLORES-200 (`swh`, `tur`, `ceb`) and
-   an NLLB-unseen language arm (`sme`), after Goal 1's Stage 2 base ships (`#11`, `#19`).
+   against 3-seed NLLB-200 1.3B fine-tuned via `machine.py` / `silnlp` on
+   FLORES-200 (`swh`, `tur`, `ceb`) and an NLLB-unseen language arm (`sme`),
+   after Goal 1's Stage 2 base ships (`#11`, `#19`).
 3. **Goal 3 (Ongoing): Public arXiv papers and reproducible benchmarks (`#25`).**
    Split into **Paper 1** (3 MB offline universal enhancer, ready first: 6-language
    CPU speller, pre-registered blind reading disambiguation, MultiBLiMP/BabyLM vs

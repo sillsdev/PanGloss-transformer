@@ -60,7 +60,8 @@ low-resource parallel corpora (500 to 25,000 sentence pairs).
   morpheme-bundle transformer (orders of magnitude smaller than 1.3B parameters)
   can match or beat fine-tuned NLLB-200 1.3B on data efficiency, unseen-stem
   generalization, and local hardware cost.
-- **Hard evaluation rule:** Comparisons against 3-seed fine-tuned NLLB-200 1.3B
+- **Hard evaluation rule:** Comparisons against 3-seed NLLB-200 1.3B fine-tuned
+  via `machine.py` / `silnlp` (matching SIL's production fine-tuning pipeline)
   must use identical train/dev/test splits, zero target-family leakage in
   pretraining, and standard external metrics on **FLORES-200** (`swh`, `tur`,
   `ceb`) plus an **NLLB-unseen language arm (`sme`)** (chrF++ / spBLEU, `#7`).
