@@ -916,3 +916,245 @@ def test_loss_ufeat_active_atom_masking_and_scaling() -> None:
             sampler,
             ufeat_norm="bogus",
         )
+    # Invalid ufeat_norm is also rejected on empty masked_pos and empty active_ufeat_mask.
+    with pytest.raises(ValueError, match="invalid ufeat_norm"):
+        model.compute_pretrain_loss(
+            h.detach(),
+            torch.zeros_like(masked_pos),
+            tgt_root,
+            tgt_upos,
+            tgt_ufeat,
+            labse,
+            sampler,
+            ufeat_norm="bogus",
+        )
+    with pytest.raises(ValueError, match="invalid ufeat_norm"):
+        model.compute_pretrain_loss(
+            h.detach(),
+            masked_pos,
+            tgt_root,
+            tgt_upos,
+            tgt_ufeat,
+            labse,
+            sampler,
+            active_ufeat_mask=torch.zeros(UFEAT_V2_DIM, dtype=torch.bool),
+            ufeat_norm="bogus",
+        )
+
+
+def test_corrupt_v2_shard_and_vocab_manifest_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pangloss_transformer.fast_parse import rust_frontend
+
+    # 1. Corrupt v2 shard: non-monotonic aff_offsets.
+    bad_mono = tmp_path / "bad_mono.safetensors"
+    write_safetensors_pure(
+        bad_mono,
+        {
+            "sent_offsets": np.array([0, 2], dtype=np.int64),
+            "root_ids": np.array([6, 7], dtype=np.int32),
+            "upos_ids": np.array([10, 10], dtype=np.int32),
+            "root_upos_ids": np.array([10, 10], dtype=np.int32),
+            "ufeat_ids": np.array([0, 1], dtype=np.uint8),
+            "ufeat_offsets": np.array([0, 1, 2], dtype=np.int64),
+            "aff_offsets": np.array([0, 2, 1], dtype=np.int64),
+            "aff_slot_ids": np.array([1, 2], dtype=np.uint8),
+            "aff_ord_ids": np.array([0, 0], dtype=np.uint8),
+            "aff_feat_offsets": np.array([0, 1, 2], dtype=np.int64),
+            "lang_ids": np.array([0], dtype=np.int32),
+        },
+        metadata={
+            "format": "pg-uv2-shard-v2",
+            "schema_version": SCHEMA_VERSION,
+            "schema_digest": SCHEMA_DIGEST,
+        },
+    )
+    with pytest.raises(ValueError, match="aff_offsets"):
+        ShardBatchDataset(bad_mono)
+
+    # 2. Corrupt v2 shard: aff_feat_offsets[aff_offsets] != ufeat_offsets.
+    bad_align = tmp_path / "bad_align.safetensors"
+    write_safetensors_pure(
+        bad_align,
+        {
+            "sent_offsets": np.array([0, 2], dtype=np.int64),
+            "root_ids": np.array([6, 7], dtype=np.int32),
+            "upos_ids": np.array([10, 10], dtype=np.int32),
+            "root_upos_ids": np.array([10, 10], dtype=np.int32),
+            "ufeat_ids": np.array([0, 1], dtype=np.uint8),
+            "ufeat_offsets": np.array([0, 2, 2], dtype=np.int64),
+            "aff_offsets": np.array([0, 1, 2], dtype=np.int64),
+            "aff_slot_ids": np.array([1, 2], dtype=np.uint8),
+            "aff_ord_ids": np.array([0, 0], dtype=np.uint8),
+            "aff_feat_offsets": np.array([0, 1, 2], dtype=np.int64),
+            "lang_ids": np.array([0], dtype=np.int32),
+        },
+        metadata={
+            "format": "pg-uv2-shard-v2",
+            "schema_version": SCHEMA_VERSION,
+            "schema_digest": SCHEMA_DIGEST,
+        },
+    )
+    with pytest.raises(ValueError, match="aff_feat_offsets\\[aff_offsets\\] != ufeat_offsets"):
+        ShardBatchDataset(bad_align)
+
+    # 3. Corrupt v2 shard: out-of-range aff_slot_ids.
+    bad_slot = tmp_path / "bad_slot.safetensors"
+    write_safetensors_pure(
+        bad_slot,
+        {
+            "sent_offsets": np.array([0, 1], dtype=np.int64),
+            "root_ids": np.array([6], dtype=np.int32),
+            "upos_ids": np.array([10], dtype=np.int32),
+            "root_upos_ids": np.array([10], dtype=np.int32),
+            "ufeat_ids": np.array([0], dtype=np.uint8),
+            "ufeat_offsets": np.array([0, 1], dtype=np.int64),
+            "aff_offsets": np.array([0, 1], dtype=np.int64),
+            "aff_slot_ids": np.array([USLOT_VOCAB_SIZE], dtype=np.uint8),
+            "aff_ord_ids": np.array([0], dtype=np.uint8),
+            "aff_feat_offsets": np.array([0, 1], dtype=np.int64),
+            "lang_ids": np.array([0], dtype=np.int32),
+        },
+        metadata={
+            "format": "pg-uv2-shard-v2",
+            "schema_version": SCHEMA_VERSION,
+            "schema_digest": SCHEMA_DIGEST,
+        },
+    )
+    with pytest.raises(ValueError, match="aff_slot_ids out of range"):
+        ShardBatchDataset(bad_slot)
+
+    # 4. Pre-unification root_vocab.json with old <BOS>/<EOS>/<MASK>/<ROOT> order fails fast.
+    old_vocab_dir = tmp_path / "old_vocab"
+    old_vocab_dir.mkdir()
+    old_specials = ["<PAD>", "<UNK>", "<BOS>", "<EOS>", "<MASK>", "<ROOT>"]
+    (old_vocab_dir / "root_vocab.json").write_text(
+        json.dumps(
+            {
+                "special_tokens": old_specials,
+                "token_to_id": {t: i for i, t in enumerate(old_specials)},
+                "freqs": [0] * 6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="special tokens mismatch"):
+        _load_root_vocab(old_vocab_dir)
+
+    # root_vocab.json with mismatched schema_digest fails fast.
+    bad_rv_dir = tmp_path / "bad_rv"
+    bad_rv_dir.mkdir()
+    (bad_rv_dir / "root_vocab.json").write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "schema_digest": "sha256:bad",
+                "special_tokens": list(SPECIAL_TOKS),
+                "token_to_id": {t: i for i, t in enumerate(SPECIAL_TOKS)},
+                "freqs": [0] * 6,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="schema_digest mismatch"):
+        _load_root_vocab(bad_rv_dir)
+
+    # 5. Empty top-level schema_version="" does not fall through to valid nested schema.version.
+    empty_ver_dir = tmp_path / "empty_ver"
+    empty_ver_dir.mkdir()
+    (empty_ver_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "",
+                "schema": {"version": SCHEMA_VERSION, "digest": SCHEMA_DIGEST},
+                "shards": [{"filename": "shard_0000.safetensors"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="conflicting schema_version|schema_version mismatch"):
+        _list_shard_paths(empty_ver_dir)
+
+    # Conflicting top-level vs nested schema.digest fails fast.
+    conflict_dir = tmp_path / "conflict"
+    conflict_dir.mkdir()
+    (conflict_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "schema_digest": SCHEMA_DIGEST,
+                "schema": {"version": SCHEMA_VERSION, "digest": "sha256:other"},
+                "shards": [{"filename": "shard_0000.safetensors"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="conflicting schema_digest"):
+        _list_shard_paths(conflict_dir)
+
+    # 6. read_safetensors falls back to read_safetensors_pure when _st_safe_open is None.
+    monkeypatch.setattr(rust_frontend, "_st_safe_open", None)
+    tensors, meta = rust_frontend.read_safetensors(bad_mono, return_metadata=True)
+    assert meta["format"] == "pg-uv2-shard-v2"
+    assert meta["schema_digest"] == SCHEMA_DIGEST
+    assert "aff_offsets" in tensors
+
+
+def test_collapse_qk_norm_and_v1_shard_fallback(tmp_path: Path) -> None:
+    from pangloss_transformer.models.universal_enhancer import collapse_to_target_enhancer
+
+    # Direct test: collapse_to_target_enhancer preserves qk_norm weights and eps.
+    bundle, vocab = _build_synthetic_bundle()
+    cfg = UniversalEnhancerConfig(
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        n_roots=vocab.n_roots,
+        norm_eps=1e-5,
+        qk_norm=True,
+    )
+    umodel = UniversalMorphEnhancer(cfg)
+    with torch.no_grad():
+        for i, blk in enumerate(umodel.blocks):
+            assert blk.self_attn.q_norm is not None and blk.self_attn.k_norm is not None
+            blk.self_attn.q_norm.weight.fill_(1.1 + 0.1 * i)
+            blk.self_attn.k_norm.weight.fill_(0.9 - 0.1 * i)
+
+    target = collapse_to_target_enhancer(
+        umodel,
+        vocab,
+        bundle["target_labse_vecs"],
+        bundle["uv2_inventory"],
+    )
+    assert target.cfg.qk_norm is True
+    for i, blk in enumerate(target.blocks):
+        assert blk.self_attn.q_norm is not None and blk.self_attn.k_norm is not None
+        assert torch.equal(blk.self_attn.q_norm.weight, umodel.blocks[i].self_attn.q_norm.weight)
+        assert torch.equal(blk.self_attn.k_norm.weight, umodel.blocks[i].self_attn.k_norm.weight)
+        assert blk.self_attn.q_norm.eps == pytest.approx(1e-5)
+        assert blk.self_attn.k_norm.eps == pytest.approx(1e-5)
+
+    # Legacy v1 .safetensors shard fallback loads cleanly with max_aff=1 and rd_aff_slot=0.
+    v1_shard = tmp_path / "legacy_v1.safetensors"
+    write_safetensors_pure(
+        v1_shard,
+        {
+            "sent_offsets": np.array([0, 2], dtype=np.int64),
+            "root_ids": np.array([6, 7], dtype=np.int32),
+            "upos_ids": np.array([10, 11], dtype=np.int32),
+            "ufeat_ids": np.array([UFEAT_V2_INDEX["NUM_PL"]], dtype=np.uint8),
+            "ufeat_offsets": np.array([0, 1, 1], dtype=np.int64),
+            "lang_ids": np.array([0], dtype=np.int32),
+        },
+        metadata={"format": "pg-uv2-shard-v1"},
+    )
+    ds = ShardBatchDataset(v1_shard)
+    assert ds.shard_format == "pg-uv2-shard-v1"
+    assert ds.max_aff == 1
+    assert np.all(ds.rd_aff_slot == 0)
+    assert np.all(ds.rd_aff_ord == 0)
+    assert int(ds.rd_aff_feat_ids[0, 0, 0]) == UFEAT_V2_INDEX["NUM_PL"]

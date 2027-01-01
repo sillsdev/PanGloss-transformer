@@ -638,6 +638,8 @@ class UniversalMorphEnhancer(nn.Module):
         ``"mean"`` (average across active atoms and tokens) or ``"sum"`` (sum across
         active atoms per token, averaged across masked tokens).
         """
+        if ufeat_norm not in ("mean", "sum"):
+            raise ValueError(f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'")
         if masked_pos.dtype != torch.bool:
             masked_pos = masked_pos.bool()
         h_m = h[masked_pos]
@@ -689,24 +691,14 @@ class UniversalMorphEnhancer(nn.Module):
                 bce_active = F.binary_cross_entropy_with_logits(
                     ufeat_logits[:, mask_t], f_tgt[:, mask_t], reduction="none"
                 )
-                if ufeat_norm == "mean":
-                    loss_ufeat = bce_active.mean()
-                elif ufeat_norm == "sum":
-                    loss_ufeat = bce_active.sum(dim=-1).mean()
-                else:
-                    raise ValueError(
-                        f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'"
-                    )
-        else:
-            if ufeat_norm == "mean":
-                loss_ufeat = F.binary_cross_entropy_with_logits(ufeat_logits, f_tgt)
-            elif ufeat_norm == "sum":
-                bce = F.binary_cross_entropy_with_logits(ufeat_logits, f_tgt, reduction="none")
-                loss_ufeat = bce.sum(dim=-1).mean()
-            else:
-                raise ValueError(
-                    f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'"
+                loss_ufeat = (
+                    bce_active.mean() if ufeat_norm == "mean" else bce_active.sum(dim=-1).mean()
                 )
+        elif ufeat_norm == "mean":
+            loss_ufeat = F.binary_cross_entropy_with_logits(ufeat_logits, f_tgt)
+        else:
+            bce = F.binary_cross_entropy_with_logits(ufeat_logits, f_tgt, reduction="none")
+            loss_ufeat = bce.sum(dim=-1).mean()
 
         loss = w_root * loss_root + w_upos * loss_upos + w_ufeat * loss_ufeat
         return {

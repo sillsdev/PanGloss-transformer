@@ -148,17 +148,18 @@ def read_safetensors(
     return_metadata: bool = False,
 ) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], dict[str, str]]:
     """Load a ``.safetensors`` file, preferring the ``safetensors`` package when installed."""
-    if use_safetensors_pkg and _HAS_SAFETENSORS_PKG:
-        if return_metadata and _st_safe_open is not None:
+    if (
+        use_safetensors_pkg
+        and _HAS_SAFETENSORS_PKG
+        and (not return_metadata or _st_safe_open is not None)
+    ):
+        if return_metadata:
             with _st_safe_open(str(path), framework="numpy") as fh:
                 raw_meta = fh.metadata() or {}
                 meta = {str(k): str(v) for k, v in raw_meta.items()}
                 tensors = {k: fh.get_tensor(k) for k in fh.keys()}
             return tensors, meta
-        loaded = dict(_st_numpy.load_file(str(path)))
-        if return_metadata:
-            return loaded, {}
-        return loaded
+        return dict(_st_numpy.load_file(str(path)))
     return read_safetensors_pure(path, return_metadata=return_metadata)
 
 

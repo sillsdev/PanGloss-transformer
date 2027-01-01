@@ -78,17 +78,54 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _validate_csr_offsets(
+    offsets: np.ndarray,
+    expected_end: int,
+    *,
+    name: str,
+    context: str,
+) -> None:
+    if offsets.ndim != 1 or offsets.shape[0] < 1:
+        raise ValueError(f"{context}: {name} must be 1D non-empty, got shape {offsets.shape}")
+    if int(offsets[0]) != 0:
+        raise ValueError(f"{context}: {name}[0] must be 0, got {int(offsets[0])}")
+    if int(offsets[-1]) != expected_end:
+        raise ValueError(
+            f"{context}: {name}[-1] must equal {expected_end}, got {int(offsets[-1])}"
+        )
+    if offsets.shape[0] > 1 and not bool(np.all(np.diff(offsets) >= 0)):
+        raise ValueError(f"{context}: {name} must be monotonically non-decreasing")
+
+
+def _validate_manifest_schema(manifest: Mapping[str, Any], context: str) -> None:
+    schema_obj = manifest.get("schema") if isinstance(manifest.get("schema"), Mapping) else {}
+    has_top_ver = "schema_version" in manifest
+    has_nest_ver = "version" in schema_obj
+    top_ver = manifest.get("schema_version") if has_top_ver else None
+    nest_ver = schema_obj.get("version") if has_nest_ver else None
+    if has_top_ver and has_nest_ver and top_ver != nest_ver:
+        raise ValueError(
+            f"{context}: conflicting schema_version ({top_ver!r}) vs schema.version ({nest_ver!r})"
+        )
+    has_top_dig = "schema_digest" in manifest
+    has_nest_dig = "digest" in schema_obj
+    top_dig = manifest.get("schema_digest") if has_top_dig else None
+    nest_dig = schema_obj.get("digest") if has_nest_dig else None
+    if has_top_dig and has_nest_dig and top_dig != nest_dig:
+        raise ValueError(
+            f"{context}: conflicting schema_digest ({top_dig!r}) vs schema.digest ({nest_dig!r})"
+        )
+    eff_ver = top_ver if has_top_ver else nest_ver
+    eff_dig = top_dig if has_top_dig else nest_dig
+    validate_schema_identity(eff_ver, eff_dig, context=context)
+
+
 def _list_shard_paths(data_dir: str | Path) -> list[Path]:
     d = Path(data_dir)
     manifest_path = d / "manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        schema_obj = manifest.get("schema") if isinstance(manifest.get("schema"), Mapping) else {}
-        validate_schema_identity(
-            manifest.get("schema_version") or schema_obj.get("version"),
-            manifest.get("schema_digest") or schema_obj.get("digest"),
-            context=str(manifest_path),
-        )
+        _validate_manifest_schema(manifest, str(manifest_path))
         entries = manifest.get("shards") or []
         paths: list[Path] = []
         for e in entries:
@@ -117,6 +154,34 @@ def _load_root_vocab(data_dir: str | Path) -> dict[str, Any]:
     if not path.is_file():
         raise FileNotFoundError(f"missing root_vocab.json in {data_dir}")
     data = json.loads(path.read_text(encoding="utf-8"))
+    validate_schema_identity(
+        data.get("schema_version") if "schema_version" in data else None,
+        data.get("schema_digest") if "schema_digest" in data else None,
+        context=str(path),
+    )
+    specials = (
+        data["special_tokens"]
+        if "special_tokens" in data
+        else (data["special_toks"] if "special_toks" in data else None)
+    )
+    if specials is not None and tuple(specials) != SPECIAL_TOKS:
+        raise ValueError(
+            f"{path}: special tokens mismatch: got {tuple(specials)!r}, expected {SPECIAL_TOKS!r}"
+        )
+    token_to_id = data.get("token_to_id")
+    if isinstance(token_to_id, Mapping):
+        for idx, tok in enumerate(SPECIAL_TOKS):
+            if tok in token_to_id and int(token_to_id[tok]) != idx:
+                raise ValueError(
+                    f"{path}: special token {tok!r} has id {token_to_id[tok]!r}, expected {idx}"
+                )
+    tokens = data.get("tokens")
+    if isinstance(tokens, Sequence) and not isinstance(tokens, (str, bytes)):
+        if len(tokens) >= len(SPECIAL_TOKS) and tuple(tokens[: len(SPECIAL_TOKS)]) != SPECIAL_TOKS:
+            raise ValueError(
+                f"{path}: tokens prefix mismatch: "
+                f"got {tuple(tokens[: len(SPECIAL_TOKS)])!r}, expected {SPECIAL_TOKS!r}"
+            )
     if "vocab_size" not in data:
         if "token_to_id" in data:
             data["vocab_size"] = len(data["token_to_id"])
@@ -370,6 +435,15 @@ class ShardBatchDataset:
         self.n_sents = int(sent_offs.shape[0]) - 1
         self.n_tokens = n_toks
         self.n_readings = n_toks
+        ctx = str(path)
+        _validate_csr_offsets(sent_offs, n_toks, name="sent_offsets", context=ctx)
+        _validate_csr_offsets(
+            ufeat_offs, int(ufeat_ids.shape[0]), name="ufeat_offsets", context=ctx
+        )
+        if ufeat_offs.shape != (n_toks + 1,):
+            raise ValueError(
+                f"{ctx}: ufeat_offsets shape {ufeat_offs.shape} != ({n_toks + 1},)"
+            )
 
         v2_keys = ("aff_offsets", "aff_slot_ids", "aff_ord_ids", "aff_feat_offsets")
         has_v2 = all(k in tensors for k in v2_keys)
@@ -405,6 +479,23 @@ class ShardBatchDataset:
                 raise ValueError(
                     f"{path}: root_upos_ids shape {root_upos_ids.shape} != ({n_toks},)"
                 )
+            _validate_csr_offsets(aff_offs, n_aff, name="aff_offsets", context=ctx)
+            _validate_csr_offsets(
+                aff_feat_offs, int(ufeat_ids.shape[0]), name="aff_feat_offsets", context=ctx
+            )
+            if not np.array_equal(aff_feat_offs[aff_offs], ufeat_offs):
+                raise ValueError(
+                    f"{ctx}: aff_feat_offsets[aff_offsets] != ufeat_offsets"
+                )
+            if n_aff > 0:
+                if int(aff_slot_ids.min()) < 0 or int(aff_slot_ids.max()) >= USLOT_VOCAB_SIZE:
+                    raise ValueError(
+                        f"{ctx}: aff_slot_ids out of range [0, {USLOT_VOCAB_SIZE})"
+                    )
+                if int(aff_ord_ids.min()) < 0 or int(aff_ord_ids.max()) >= UORD_VOCAB_SIZE:
+                    raise ValueError(
+                        f"{ctx}: aff_ord_ids out of range [0, {UORD_VOCAB_SIZE})"
+                    )
 
             max_aff_raw = int(np.max(aff_offs[1:] - aff_offs[:-1])) if n_toks > 0 else 0
             max_f_raw = int(np.max(aff_feat_offs[1:] - aff_feat_offs[:-1])) if n_aff > 0 else 0

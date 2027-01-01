@@ -365,7 +365,10 @@ class MuonV2(torch.optim.Optimizer):
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         sd = dict(state_dict)
         inner = sd.pop("_inner_adamw", None)
+        target_cautious = [bool(g["cautious"]) for g in self.param_groups]
         super().load_state_dict(sd)
+        for group, orig_cautious in zip(self.param_groups, target_cautious, strict=True):
+            group["cautious"] = orig_cautious
         if self._inner_adamw is None:
             # Migrate _inner_adamw state into self.state when loading cautious=False -> True.
             if inner is not None:

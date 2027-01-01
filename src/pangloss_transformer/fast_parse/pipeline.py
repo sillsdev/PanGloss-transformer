@@ -344,10 +344,10 @@ class UV2MorphLookupTable:
         np.cumsum(aff_counts_tok, out=aff_offsets[1:])
         total_aff = int(aff_offsets[-1])
 
-        ufeat_counts_tok = self.ufeat_counts[cls]
+        aff_feat_tok_counts = self.aff_feat_counts.sum(axis=1, dtype=np.int32)[cls]
         ufeat_offsets = np.empty(n_tok + 1, dtype=np.int64)
         ufeat_offsets[0] = 0
-        np.cumsum(ufeat_counts_tok, out=ufeat_offsets[1:])
+        np.cumsum(aff_feat_tok_counts, out=ufeat_offsets[1:])
         total_feats = int(ufeat_offsets[-1])
 
         if total_aff == 0 or self.max_aff == 0:
@@ -1124,11 +1124,25 @@ def _pack_shard_tensors(
 
     for lang, sidx in assignments:
         d = data_by_lang[lang]
+        aff_fields = (d.aff_offsets, d.aff_slot_ids, d.aff_ord_ids, d.aff_feat_offsets)
+        n_set = sum(x is not None for x in aff_fields)
+        if n_set not in (0, 4):
+            raise ValueError(
+                f"AnnotatedLangData for {d.lang!r} has partial v2 affix fields; "
+                "all four of aff_offsets/aff_slot_ids/aff_ord_ids/aff_feat_offsets "
+                "must be provided together or all None"
+            )
         t0 = int(d.sent_offsets[sidx])
         t1 = int(d.sent_offsets[sidx + 1])
         nt = t1 - t0
+        nf_sent = int(d.ufeat_offsets[t1]) - int(d.ufeat_offsets[t0])
+        if n_set == 0 and nf_sent > 0:
+            raise ValueError(
+                f"AnnotatedLangData for {d.lang!r} has ufeat_ids without v2 affix slot fields; "
+                "cannot pack non-empty features into pg-uv2-shard-v2 without losing CSR invariants"
+            )
         total_toks += nt
-        total_ufeat += int(d.ufeat_offsets[t1]) - int(d.ufeat_offsets[t0])
+        total_ufeat += nf_sent
         if d.aff_offsets is not None:
             total_aff += int(d.aff_offsets[t1]) - int(d.aff_offsets[t0])
         lang_sent_counts[lang] = lang_sent_counts.get(lang, 0) + 1

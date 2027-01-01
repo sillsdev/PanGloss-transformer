@@ -270,6 +270,7 @@ def test_muonv2_load_cautious_false_into_true_preserves_adamw_state() -> None:
     assert opt_dst._inner_adamw is None
 
     opt_dst.load_state_dict(src_sd)
+    assert all(g["cautious"] is True for g in opt_dst.param_groups)
     for p_s, p_d in zip(pa_src, pa_dst, strict=True):
         ist = opt_src._inner_adamw.state[p_s]
         dst_st = opt_dst.state[p_d]
@@ -286,6 +287,27 @@ def test_muonv2_load_cautious_false_into_true_preserves_adamw_state() -> None:
     opt_dst.step()
     for p_d in pa_dst:
         assert opt_dst.state[p_d]["step"] == 4
+
+    # Round-trip back: cautious=True -> cautious=False preserves group["cautious"]=False.
+    true_sd = copy.deepcopy(opt_dst.state_dict())
+    assert "_inner_adamw" not in true_sd
+    pm_rt = [nn.Parameter(p.detach().clone()) for p in pm_dst]
+    pa_rt = [nn.Parameter(p.detach().clone()) for p in pa_dst]
+    opt_rt = MuonV2(pm_rt, pa_rt, lr=1e-2, adamw_lr=2e-3, cautious=False, batched=True)
+    opt_rt.load_state_dict(true_sd)
+    assert opt_rt._inner_adamw is not None
+    assert all(g["cautious"] is False for g in opt_rt.param_groups)
+    for p_d, p_r in zip(pa_dst, pa_rt, strict=True):
+        assert "exp_avg" not in opt_rt.state.get(p_r, {})
+        st_in = opt_rt._inner_adamw.state[p_r]
+        assert int(st_in["step"].item()) == 4
+        assert torch.equal(st_in["exp_avg"], opt_dst.state[p_d]["exp_avg"])
+        assert torch.equal(st_in["exp_avg_sq"], opt_dst.state[p_d]["exp_avg_sq"])
+    for p in pm_rt + pa_rt:
+        p.grad = torch.randn(p.shape, generator=gen) * 0.05
+    opt_rt.step()
+    for p_r in pa_rt:
+        assert int(opt_rt._inner_adamw.state[p_r]["step"].item()) == 5
 
 
 def test_muonv2_legacy_migration_no_collisions_stale_keys_or_aliasing() -> None:

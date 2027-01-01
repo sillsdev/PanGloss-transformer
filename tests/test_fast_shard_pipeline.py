@@ -1014,3 +1014,57 @@ def test_interleave_edge_cases() -> None:
     assert len(sparse) == 6
     assert sum(sizes) == 3
     assert max(sizes) - min(sizes) <= 1
+
+
+def test_map_classes_v2_handles_shared_atom_across_slots() -> None:
+    """Finnish-style Number=Plur|Number[psor]=Plur emits NUM_PL in both NUM_GEN and POSS."""
+    pos_list = ["NOUN", "NOUN"]
+    feats_list = ["Case=Nom|Number=Plur|Number[psor]=Plur|Person[psor]=1", "Number=Sing"]
+    table = build_morph_lookup(pos_list, feats_list)
+    cls_ids = np.array([0, 1, 0], dtype=np.int32)
+
+    v2_upos, v2_ufeat, v2_uoff, v2_aoff, v2_slot, v2_ord, v2_afoff = table.map_classes_v2(cls_ids)
+    assert v2_upos.tolist() == [UPOS_TO_ID["NOUN"]] * 3
+    assert np.array_equal(v2_afoff[v2_aoff], v2_uoff)
+    assert int(v2_afoff[-1]) == int(v2_ufeat.shape[0])
+    tok0_ref = map_ud_to_uv2(pos_list[0], feats_list[0])
+    a0, a1 = int(v2_aoff[0]), int(v2_aoff[1])
+    got_elems = [
+        (
+            int(v2_slot[a]),
+            int(v2_ord[a]),
+            tuple(int(x) for x in v2_ufeat[int(v2_afoff[a]) : int(v2_afoff[a + 1])]),
+        )
+        for a in range(a0, a1)
+    ]
+    assert got_elems == [(m.slot_id(), m.ord_bucket, m.feat_ids()) for m in tok0_ref.morphs]
+    # NUM_PL appears twice (once in NUM_GEN, once in POSS).
+    assert int(v2_uoff[1] - v2_uoff[0]) == sum(len(m.feats) for m in tok0_ref.morphs)
+    assert int(v2_uoff[1] - v2_uoff[0]) > len(table.ufeat_lists[0])
+
+
+def test_pack_shard_tensors_rejects_partial_and_nonempty_v1_lang_data() -> None:
+    partial = AnnotatedLangData(
+        lang="en",
+        lang_id=0,
+        lemmas=["cat"],
+        upos_ids=np.array([UPOS_TO_ID["NOUN"]], dtype=np.int32),
+        ufeat_ids=np.empty(0, dtype=np.uint8),
+        ufeat_offsets=np.array([0, 0], dtype=np.int64),
+        sent_offsets=np.array([0, 1], dtype=np.int64),
+        aff_offsets=np.array([0, 0], dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="partial v2 affix fields"):
+        _pack_shard_tensors([("en", 0)], {"en": partial}, {"cat": 6})
+
+    v1_nonempty = AnnotatedLangData(
+        lang="en",
+        lang_id=0,
+        lemmas=["cats"],
+        upos_ids=np.array([UPOS_TO_ID["NOUN"]], dtype=np.int32),
+        ufeat_ids=np.array([2], dtype=np.uint8),
+        ufeat_offsets=np.array([0, 1], dtype=np.int64),
+        sent_offsets=np.array([0, 1], dtype=np.int64),
+    )
+    with pytest.raises(ValueError, match="without v2 affix slot fields"):
+        _pack_shard_tensors([("en", 0)], {"en": v1_nonempty}, {"cats": 6})
