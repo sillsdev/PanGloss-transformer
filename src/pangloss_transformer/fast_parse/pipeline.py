@@ -58,6 +58,10 @@ from pangloss_transformer.fast_parse.rust_frontend import (
 from pangloss_transformer.fast_parse.rust_frontend import (
     write_safetensors_pure as _write_safetensors_pure,
 )
+from pangloss_transformer.fast_parse.spacy_license import (
+    check_spacy_license,
+    normalize_license_profile,
+)
 from pangloss_transformer.models.vocab import (
     ID_BOS,
     ID_EOS,
@@ -1064,7 +1068,14 @@ def _annotate_with_spacy_gpu(
     )
 
 
-def _load_spacy_gpu_model(model_name: str, device: str) -> Any:
+def _load_spacy_gpu_model(
+    model_name: str,
+    device: str,
+    *,
+    license_profile: str = "A",
+) -> Any:
+    check_spacy_license(model_name, profile=license_profile)
+
     import torch  # lazy import
 
     from pangloss_transformer.fast_parse.spacy_exact_gpu import FastSpacyExactGPU
@@ -1257,6 +1268,7 @@ def build_uv2_shards(
     license: str | None = None,
     licenses: Mapping[str, str] | None = None,
     allow_share_alike: bool = False,
+    license_profile: str = "A",
     spacy_models: Mapping[str, str] | None = None,
     rust_binary: str | Path | None = None,
     use_rust: bool = True,
@@ -1307,6 +1319,7 @@ def build_uv2_shards(
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     if total_sents is not None and total_sents < 0:
         raise ValueError(f"total_sents must be >= 0, got {total_sents}")
+    eff_license_profile = normalize_license_profile(license_profile)
 
     base_policy = resolve_default_exclude_policy(exclude_path)
     policy = (
@@ -1377,6 +1390,7 @@ def build_uv2_shards(
                 "batch_size": batch_size,
                 "total_sents": total_sents,
                 "allow_share_alike": allow_share_alike,
+                "license_profile": eff_license_profile,
                 "frontend": frontend_name,
             },
             "command": list(command) if command is not None else [],
@@ -1423,7 +1437,11 @@ def build_uv2_shards(
                     f"No spaCy _sm model configured for language {lang!r}; "
                     "pass spacy_models={lang: model_name} or an annotator."
                 )
-            gpu_model = _load_spacy_gpu_model(model_name, device)
+            gpu_model = _load_spacy_gpu_model(
+                model_name,
+                device,
+                license_profile=eff_license_profile,
+            )
             wmeta = gpu_model.weights_meta
             if rust_exe is not None and wmeta.hash_columns == DEFAULT_HASH_COLUMNS:
                 sentences, precomputed = _tokenize_file_rust(
@@ -1632,6 +1650,7 @@ def build_uv2_shards(
                 "batch_size": batch_size,
                 "total_sents": total_sents,
                 "allow_share_alike": allow_share_alike,
+                "license_profile": eff_license_profile,
                 "frontend": frontend_name,
             },
             "command": list(command) if command is not None else [],

@@ -38,6 +38,13 @@ from pangloss_transformer.fast_parse.rust_frontend import (
     split_batch_by_sentence,
     write_safetensors_pure,
 )
+from pangloss_transformer.fast_parse.spacy_license import (
+    PROFILE_A_ALLOWED,
+    PROFILE_B_EXTRA_ALLOWED,
+    VALID_LICENSE_PROFILES,
+    check_spacy_license,
+    normalize_license_profile,
+)
 
 # Lazy exports for spacy_exact_gpu so importing fast_parse.pipeline never eagerly imports torch.
 _LAZY_SPACY_EXPORTS = frozenset(
@@ -79,6 +86,8 @@ __all__ = [
     "DEFAULT_TABLE_ROWS",
     "DEFAULT_WIDTH",
     "DEFAULT_WINDOW_SIZE",
+    "PROFILE_A_ALLOWED",
+    "PROFILE_B_EXTRA_ALLOWED",
     "ROOT_BOS_ID",
     "ROOT_EOS_ID",
     "ROOT_MASK_ID",
@@ -91,11 +100,13 @@ __all__ = [
     "ShardBuildResult",
     "SpacySmWeights",
     "UV2MorphLookupTable",
+    "VALID_LICENSE_PROFILES",
     "apply_edit_tree",
     "build_morph_lookup",
     "build_root_vocab",
     "build_upos_lookup",
     "build_uv2_shards",
+    "check_spacy_license",
     "compute_root_freqs",
     "compute_temperature_probs",
     "decode_token_strings",
@@ -108,6 +119,7 @@ __all__ = [
     "interleave_language_sentences",
     "murmur3_x64_128_u64",
     "murmurhash64a",
+    "normalize_license_profile",
     "read_safetensors",
     "read_safetensors_pure",
     "resolve_default_exclude_policy",
