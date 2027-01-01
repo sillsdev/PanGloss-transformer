@@ -393,9 +393,34 @@ def _cmd_pull_base(args: argparse.Namespace) -> int:
 def _cmd_export_base(args: argparse.Namespace) -> int:
     import json
 
-    from .export.base_bundle import export_base_bundle
+    from .export.base_bundle import _validate_simple_name, export_base_bundle
 
     try:
+        src_path = Path(args.ckpt)
+        out_dir = Path(args.out_dir)
+        if src_path.is_dir():
+            if not args.pgbase1:
+                raise ValueError("--ckpt directory input requires --pgbase1")
+            from .export.pgbase1 import export_pgbase1, validate_pgbase1
+
+            clean_name = _validate_simple_name(args.name, label="name")
+            pgbase_out = out_dir / f"{clean_name}.pgbase1"
+            export_pgbase1(src_path, pgbase_out, dtype=args.dtype, validate=True)
+            arch = validate_pgbase1(pgbase_out)
+            summary = {
+                "out_dir": str(out_dir),
+                "name": clean_name,
+                "dtype": args.dtype,
+                "pgbase1_out": str(pgbase_out),
+                "pgbase1_bytes": pgbase_out.stat().st_size,
+                "schema_version": arch.metadata["schema_version"],
+                "schema_digest": arch.metadata["schema_digest"],
+                "n_tensors": len(arch.tensors),
+                "qk_norm": arch.config.qk_norm,
+            }
+            print(json.dumps(summary, indent=2))
+            return 0
+
         bundle_dir = export_base_bundle(
             args.ckpt,
             args.out_dir,
@@ -412,6 +437,13 @@ def _cmd_export_base(args: argparse.Namespace) -> int:
             "schema_digest": manifest["schema_digest"],
             "stripped_keys": manifest["stripped_keys"],
         }
+        if args.pgbase1:
+            from .export.pgbase1 import export_pgbase1
+
+            pgbase_out = bundle_dir / f"{manifest['name']}.pgbase1"
+            export_pgbase1(bundle_dir, pgbase_out, dtype=args.dtype, validate=True)
+            summary["pgbase1_out"] = str(pgbase_out)
+            summary["pgbase1_bytes"] = pgbase_out.stat().st_size
         print(json.dumps(summary, indent=2))
         return 0
     except (ValueError, KeyError, TypeError) as exc:
@@ -847,6 +879,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--name",
         default="base",
         help="Base filename stem for <name>.safetensors (default: base).",
+    )
+    export_base_parser.add_argument(
+        "--pgbase1",
+        action="store_true",
+        help=(
+            "Also emit a frozen PGBASE1 v1 binary (<name>.pgbase1) in --out-dir "
+            "(also accepts an existing base-bundle directory as --ckpt torch-free)."
+        ),
     )
 
     return parser
