@@ -205,3 +205,96 @@ def test_build_uv2_shards_validates_and_records_license_profile(tmp_path: Path) 
         dry_run=True,
     )
     assert res.manifest["config"]["license_profile"] == "A"
+    assert res.manifest["config"]["allow_share_alike"] is False
+
+    # license_profile="B" implies allow_share_alike=True and permits CC-BY-SA-4.0.
+    res_b = fp_pipeline.build_uv2_shards(
+        {"en": en_file},
+        tmp_path / "out_b",
+        dry_run=True,
+        license_profile="B",
+        licenses={"en": "CC-BY-SA-4.0"},
+    )
+    assert res_b.manifest["config"]["license_profile"] == "B"
+    assert res_b.manifest["config"]["allow_share_alike"] is True
+
+    # allow_share_alike=True alone resolves license_profile to "B".
+    res_sa = fp_pipeline.build_uv2_shards(
+        {"en": en_file},
+        tmp_path / "out_sa",
+        dry_run=True,
+        allow_share_alike=True,
+        licenses={"en": "CC-BY-SA-4.0"},
+    )
+    assert res_sa.manifest["config"]["license_profile"] == "B"
+    assert res_sa.manifest["config"]["allow_share_alike"] is True
+
+    # Conflicting explicit pairs fail fast.
+    with pytest.raises(ValueError, match="conflicts with license_profile='A'"):
+        fp_pipeline.build_uv2_shards(
+            {"en": en_file},
+            tmp_path / "out_bad_ab",
+            dry_run=True,
+            license_profile="A",
+            allow_share_alike=True,
+        )
+    with pytest.raises(ValueError, match="conflicts with license_profile='B'"):
+        fp_pipeline.build_uv2_shards(
+            {"en": en_file},
+            tmp_path / "out_bad_ba",
+            dry_run=True,
+            license_profile="B",
+            allow_share_alike=False,
+        )
+
+
+def test_fast_shard_cli_license_profile_flag(tmp_path: Path) -> None:
+    from pangloss_transformer import cli
+
+    en_file = tmp_path / "en.txt"
+    en_file.write_text("The cat sleeps.\n", encoding="utf-8")
+
+    rc_a = cli.main(
+        [
+            "fast-shard",
+            "--input",
+            f"en={en_file}",
+            "--out-dir",
+            str(tmp_path / "out_a"),
+            "--dry-run",
+            "--no-rust",
+            "--license-profile",
+            "A",
+        ]
+    )
+    assert rc_a == 0
+
+    rc_b = cli.main(
+        [
+            "fast-shard",
+            "--input",
+            f"en={en_file}",
+            "--out-dir",
+            str(tmp_path / "out_b"),
+            "--dry-run",
+            "--no-rust",
+            "--license-profile",
+            "B",
+        ]
+    )
+    assert rc_b == 0
+
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(
+            [
+                "fast-shard",
+                "--input",
+                f"en={en_file}",
+                "--out-dir",
+                str(tmp_path / "out_c"),
+                "--dry-run",
+                "--license-profile",
+                "C",
+            ]
+        )
+    assert exc_info.value.code == 2

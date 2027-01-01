@@ -130,6 +130,32 @@ def resolve_default_exclude_policy(exclude_path: str | Path | None = None) -> Ex
     return merge_exclude_policies(base_policy, extra_policy)
 
 
+def _resolve_license_settings(
+    *,
+    license_profile: str | None,
+    allow_share_alike: bool | None,
+) -> tuple[str, bool]:
+    """Keep ``license_profile`` (``"A"``/``"B"``) and ``allow_share_alike`` consistent."""
+    if license_profile is None:
+        if allow_share_alike is True:
+            return "B", True
+        return "A", False
+    eff_profile = normalize_license_profile(license_profile)
+    if allow_share_alike is None:
+        return eff_profile, eff_profile == "B"
+    if eff_profile == "A" and allow_share_alike:
+        raise ValueError(
+            "allow_share_alike=True conflicts with license_profile='A'; "
+            "pass license_profile='B' to opt into ShareAlike sources"
+        )
+    if eff_profile == "B" and not allow_share_alike:
+        raise ValueError(
+            "allow_share_alike=False conflicts with license_profile='B'; "
+            "pass license_profile='A' for non-ShareAlike defaults"
+        )
+    return eff_profile, allow_share_alike
+
+
 def _validate_shard_licenses(
     sorted_langs: Sequence[str],
     policy: ExcludePolicy,
@@ -1267,8 +1293,8 @@ def build_uv2_shards(
     exclude_path: str | Path | None = None,
     license: str | None = None,
     licenses: Mapping[str, str] | None = None,
-    allow_share_alike: bool = False,
-    license_profile: str = "A",
+    allow_share_alike: bool | None = None,
+    license_profile: str | None = None,
     spacy_models: Mapping[str, str] | None = None,
     rust_binary: str | Path | None = None,
     use_rust: bool = True,
@@ -1299,7 +1325,13 @@ def build_uv2_shards(
         exclude_path: Optional path to an additive ``exclude-families.yaml`` file.
         license: Optional default SPDX/license identifier validated for all languages.
         licenses: Optional per-language license identifiers validated against ``policy``.
-        allow_share_alike: Whether ShareAlike licenses are permitted when validating licenses.
+        allow_share_alike: Optional override for whether ShareAlike licenses are
+            permitted. When omitted, derived from ``license_profile`` (``True``
+            for ``"B"``, ``False`` for ``"A"``). Passing a conflicting value
+            with an explicit ``license_profile`` raises ``ValueError``.
+        license_profile: License profile (``"A"`` MIT-safe non-ShareAlike default,
+            or ``"B"`` opt-in ShareAlike research). When omitted and
+            ``allow_share_alike=True``, resolves to ``"B"``.
         spacy_models: Optional mapping overriding default ``_sm`` model names per language.
         rust_binary: Optional explicit path to ``pg-fast-shard``.
         use_rust: Prefer ``pg-fast-shard`` when available; fall back to pure Python otherwise.
@@ -1319,7 +1351,10 @@ def build_uv2_shards(
         raise ValueError(f"batch_size must be >= 1, got {batch_size}")
     if total_sents is not None and total_sents < 0:
         raise ValueError(f"total_sents must be >= 0, got {total_sents}")
-    eff_license_profile = normalize_license_profile(license_profile)
+    eff_license_profile, eff_allow_share_alike = _resolve_license_settings(
+        license_profile=license_profile,
+        allow_share_alike=allow_share_alike,
+    )
 
     base_policy = resolve_default_exclude_policy(exclude_path)
     policy = (
@@ -1343,7 +1378,7 @@ def build_uv2_shards(
         policy,
         default_license=license,
         licenses=licenses,
-        allow_share_alike=allow_share_alike,
+        allow_share_alike=eff_allow_share_alike,
     )
     lang_to_id = {lang: i for i, lang in enumerate(sorted_langs)}
     model_map = dict(DEFAULT_SPACY_MODELS)
@@ -1389,7 +1424,7 @@ def build_uv2_shards(
                 "min_root_freq": min_root_freq,
                 "batch_size": batch_size,
                 "total_sents": total_sents,
-                "allow_share_alike": allow_share_alike,
+                "allow_share_alike": eff_allow_share_alike,
                 "license_profile": eff_license_profile,
                 "frontend": frontend_name,
             },
@@ -1649,7 +1684,7 @@ def build_uv2_shards(
                 "min_root_freq": min_root_freq,
                 "batch_size": batch_size,
                 "total_sents": total_sents,
-                "allow_share_alike": allow_share_alike,
+                "allow_share_alike": eff_allow_share_alike,
                 "license_profile": eff_license_profile,
                 "frontend": frontend_name,
             },

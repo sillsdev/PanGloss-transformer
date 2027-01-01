@@ -78,6 +78,8 @@ def _cmd_fast_shard(args: argparse.Namespace) -> int:
             str(args.min_root_freq),
             "--batch-size",
             str(args.batch_size),
+            "--license-profile",
+            str(args.license_profile),
         ]
     )
     if args.total_sents is not None:
@@ -103,6 +105,7 @@ def _cmd_fast_shard(args: argparse.Namespace) -> int:
             total_sents=args.total_sents,
             dry_run=bool(args.dry_run),
             exclude_path=Path(args.exclude) if args.exclude else None,
+            license_profile=args.license_profile,
             spacy_models=spacy_models,
             use_rust=not bool(args.no_rust),
             command=sanitized_cmd,
@@ -681,6 +684,15 @@ def build_parser() -> argparse.ArgumentParser:
     fast_shard_parser.add_argument(
         "--exclude",
         help="Optional path to an exclude-families.yaml policy file.",
+    )
+    fast_shard_parser.add_argument(
+        "--license-profile",
+        choices=("A", "B"),
+        default="A",
+        help=(
+            "License profile for corpora and spaCy models: 'A' (MIT-safe "
+            "non-ShareAlike default) or 'B' (opt-in ShareAlike research)."
+        ),
     )
     fast_shard_parser.add_argument(
         "--spacy-model",
