@@ -347,6 +347,75 @@ def _cmd_export(args: argparse.Namespace) -> int:
         return 1
 
 
+def _cmd_pull_base(args: argparse.Namespace) -> int:
+    # Lazy import keeps top-level CLI lightweight and strictly torch-free.
+    from .export.base_bundle import list_registry_models, pull_base
+
+    try:
+        if args.list:
+            models = list_registry_models(args.registry)
+            if not models:
+                print("No base models registered.")
+                return 0
+            for entry in models:
+                ver = entry.version or "-"
+                desc = f"  {entry.description}" if entry.description else ""
+                print(
+                    f"{entry.name}\tversion={ver}\tdtype={entry.dtype}\t"
+                    f"schema={entry.schema_version}{desc}"
+                )
+            return 0
+
+        if not args.name:
+            raise ValueError("specify a base model name or pass --list")
+        target = pull_base(
+            args.name,
+            registry_path=args.registry,
+            cache_dir=args.cache_dir,
+            out_dir=args.out_dir,
+        )
+        print(f"OK [pull-base]: {args.name} -> {target}")
+        return 0
+    except (KeyError, ValueError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, RuntimeError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+def _cmd_export_base(args: argparse.Namespace) -> int:
+    import json
+
+    from .export.base_bundle import export_base_bundle
+
+    try:
+        bundle_dir = export_base_bundle(
+            args.ckpt,
+            args.out_dir,
+            dtype=args.dtype,
+            name=args.name,
+        )
+        manifest = json.loads((bundle_dir / "manifest.json").read_text(encoding="utf-8"))
+        summary = {
+            "out_dir": str(bundle_dir),
+            "name": manifest["name"],
+            "dtype": manifest["dtype"],
+            "weights_file": manifest["weights_file"],
+            "schema_version": manifest["schema_version"],
+            "schema_digest": manifest["schema_digest"],
+            "stripped_keys": manifest["stripped_keys"],
+        }
+        print(json.dumps(summary, indent=2))
+        return 0
+    except (ValueError, KeyError, TypeError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    except (FileNotFoundError, ImportError, OSError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
 def _cmd_corpus_validate(args: argparse.Namespace) -> int:
     exclude_path = Path(args.exclude) if args.exclude else None
     if exclude_path is not None and not args.config:
@@ -698,6 +767,65 @@ def build_parser() -> argparse.ArgumentParser:
         help="Export ema_shadow weights when present in --ckpt.",
     )
 
+    pull_base_parser = subparsers.add_parser(
+        "pull-base",
+        help="List or download verified Stage 2 universal base-model bundles.",
+    )
+    pull_base_parser.add_argument(
+        "name",
+        nargs="?",
+        help="Registered base model name to download and verify.",
+    )
+    pull_base_parser.add_argument(
+        "--list",
+        action="store_true",
+        help="List available base models in the registry and exit.",
+    )
+    pull_base_parser.add_argument(
+        "--registry",
+        help="Optional path to registry.json (defaults to models/registry.json).",
+    )
+    pull_base_parser.add_argument(
+        "--cache-dir",
+        help=(
+            "Optional local cache root directory "
+            "(defaults to ~/.cache/pangloss-transformer/bases)."
+        ),
+    )
+    pull_base_parser.add_argument(
+        "--out-dir",
+        help="Optional explicit output directory for the downloaded bundle.",
+    )
+
+    export_base_parser = subparsers.add_parser(
+        "export-base",
+        help="Export a universal base-model bundle (safetensors + JSON, zero pickle).",
+    )
+    export_base_parser.add_argument(
+        "--ckpt",
+        required=True,
+        help="Path to PyTorch .pt checkpoint to export.",
+    )
+    export_base_parser.add_argument(
+        "--out-dir",
+        required=True,
+        help=(
+            "Destination directory for <name>.safetensors, config.json, "
+            "schema.json, manifest.json."
+        ),
+    )
+    export_base_parser.add_argument(
+        "--dtype",
+        choices=("fp16", "fp32"),
+        default="fp16",
+        help="Floating-point storage dtype for universal weights (default: fp16).",
+    )
+    export_base_parser.add_argument(
+        "--name",
+        default="base",
+        help="Base filename stem for <name>.safetensors (default: base).",
+    )
+
     return parser
 
 
@@ -716,6 +844,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _cmd_fast_shard(args)
     if args.command == "export":
         return _cmd_export(args)
+    if args.command == "pull-base":
+        return _cmd_pull_base(args)
+    if args.command == "export-base":
+        return _cmd_export_base(args)
     parser.print_help()
     return 0
 
