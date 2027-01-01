@@ -831,7 +831,7 @@ class TargetSentenceDataset:
 
 
 def _forward_cand_lps(
-    net: TargetMorphEnhancer,
+    net: TargetMorphEnhancer | nn.Module,
     data: TargetSentenceDataset,
     batch: Mapping[str, Any],
 ) -> torch.Tensor:
@@ -843,7 +843,8 @@ def _forward_cand_lps(
         batch["ctx_rd"],
         batch["masked_pos"],
     )
-    h_all = net.encode(x, valid_mask=batch["valid_mask"])
+    # Route through __call__/forward so torch.compile OptimizedModule actually fires.
+    h_all = net(x, valid_mask=batch["valid_mask"])
     h_tgt = h_all[batch["tgt_b"], batch["tgt_t"]]
     cr = batch["cand_rid"]
     return net.score_reading_factors(

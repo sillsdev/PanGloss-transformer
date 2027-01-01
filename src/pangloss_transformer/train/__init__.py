@@ -12,6 +12,7 @@ from typing import Any
 
 _EXPORTS: dict[str, str] = {
     "CKPT_FORMAT": "pretrain",
+    "MuonV2": "muon",
     "SampledRootSoftmax": "finetune",
     "ShardBatchDataset": "pretrain",
     "TargetSentenceDataset": "finetune",
@@ -36,6 +37,8 @@ _EXPORTS: dict[str, str] = {
     "run_cooldown": "pretrain",
     "run_finetune": "finetune",
     "run_pretrain": "pretrain",
+    "zeropower_via_newtonschulz5": "muon",
+    "zeropower_via_newtonschulz5_batched": "muon",
 }
 
 __all__ = sorted(_EXPORTS.keys())
