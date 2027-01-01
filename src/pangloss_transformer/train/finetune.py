@@ -458,8 +458,11 @@ class SampledRootSoftmax(nn.Module):
         k_neg: int | None = None,
         generator: torch.Generator | None = None,
         reduction: str = "mean",
+        z_loss_weight: float = 0.0,
     ) -> torch.Tensor:
         """Compute importance-sampled cross-entropy projecting only active candidate roots."""
+        if not math.isfinite(z_loss_weight) or z_loss_weight < 0.0:
+            raise ValueError(f"z_loss_weight must be finite and >= 0, got {z_loss_weight}")
         if h.size(0) == 0 or target_ids.numel() == 0:
             return h.sum() * 0.0
 
@@ -519,7 +522,10 @@ class SampledRootSoftmax(nn.Module):
         neg_logits[ar, target_col] = float("-inf")
 
         all_terms = torch.cat([pos_logits.unsqueeze(1), neg_logits], dim=1)
-        losses = torch.logsumexp(all_terms, dim=1) - pos_logits
+        lse = torch.logsumexp(all_terms, dim=1)
+        losses = lse - pos_logits
+        if z_loss_weight > 0.0:
+            losses = losses + float(z_loss_weight) * lse.pow(2)
         if reduction == "sum":
             return losses.sum()
         if reduction == "none":
@@ -613,6 +619,39 @@ def build_root_anchor_weights(
     if n_special > 0:
         seen[: min(n_special, seen.numel())] = False
     w[seen] = float(anchor_lambda) / (1.0 + c[seen] / float(anchor_tau))
+    return w
+
+
+def build_morph_anchor_weights(
+    morph_counts: torch.Tensor,
+    *,
+    anchor_weight: float,
+    feature_seeded_mask: torch.Tensor | None = None,
+    n_special: int = 2,
+) -> torch.Tensor:
+    """Compute frequency-adaptive L2 anchor weights ``w / (1 + c_m)`` on seen morphs.
+
+    Mirrors ADR 0003: when ``feature_seeded_mask`` is supplied, only feature-seeded
+    morph rows are anchored toward their collapsed pretrained init so unmapped
+    random-init affixes can specialize freely.
+    """
+    if not math.isfinite(anchor_weight) or anchor_weight < 0.0:
+        raise ValueError(f"morph_anchor_weight must be finite and >= 0, got {anchor_weight}")
+    c = morph_counts.detach().float()
+    w = torch.zeros_like(c)
+    if anchor_weight == 0.0:
+        return w
+    seen = c > 0
+    if n_special > 0:
+        seen[: min(n_special, seen.numel())] = False
+    if feature_seeded_mask is not None:
+        if feature_seeded_mask.shape != seen.shape:
+            raise ValueError(
+                f"feature_seeded_mask shape {tuple(feature_seeded_mask.shape)} != "
+                f"{tuple(seen.shape)}"
+            )
+        seen = seen & feature_seeded_mask.to(device=seen.device, dtype=torch.bool)
+    w[seen] = float(anchor_weight) / (1.0 + c[seen])
     return w
 
 
@@ -1011,6 +1050,8 @@ def run_finetune(
     freeze_unseen: bool = False,
     root_anchor_lambda: float = 0.0,
     root_anchor_tau: float = 5.0,
+    morph_anchor_weight: float = 0.0,
+    lp_ft_warmup_epochs: int = 0,
     leipzig_seed: bool = False,
     leipzig_overlay: bool = False,
     ufeat_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
@@ -1046,6 +1087,10 @@ def run_finetune(
         raise ValueError(f"root_anchor_lambda must be finite and >= 0, got {root_anchor_lambda}")
     if not math.isfinite(root_anchor_tau) or root_anchor_tau <= 0.0:
         raise ValueError(f"root_anchor_tau must be finite and > 0, got {root_anchor_tau}")
+    if not math.isfinite(morph_anchor_weight) or morph_anchor_weight < 0.0:
+        raise ValueError(f"morph_anchor_weight must be finite and >= 0, got {morph_anchor_weight}")
+    if lp_ft_warmup_epochs < 0:
+        raise ValueError(f"lp_ft_warmup_epochs must be >= 0, got {lp_ft_warmup_epochs}")
 
     random.seed(seed)
     np.random.seed(seed)
@@ -1188,7 +1233,11 @@ def run_finetune(
         else None
     )
     init_root_bias_d = net.root_bias.detach().clone() if freeze_unseen else None
-    init_E_morph_d = net.E_morph.weight.detach().clone() if freeze_unseen else None
+    init_E_morph_d = (
+        net.E_morph.weight.detach().clone()
+        if (freeze_unseen or morph_anchor_weight > 0.0)
+        else None
+    )
     root_anchor_w_d = (
         build_root_anchor_weights(
             train_root_counts,
@@ -1198,6 +1247,40 @@ def run_finetune(
         if root_anchor_lambda > 0.0
         else None
     )
+    morph_anchor_w_d: torch.Tensor | None = None
+    if morph_anchor_weight > 0.0:
+        seeded_mask_d: torch.Tensor | None = None
+        if arm == "pretrained" and uv2_inv is not None:
+            from ..models.universal_enhancer import target_vocab_to_uv2_tables
+
+            tables = target_vocab_to_uv2_tables(vocab, uv2_inv)
+            active_ufeat_flags: list[bool] | None = None
+            if eff_ufeat_counts is not None and umodel is not None:
+                raw_c = (
+                    eff_ufeat_counts.detach().cpu().numpy()
+                    if isinstance(eff_ufeat_counts, torch.Tensor)
+                    else eff_ufeat_counts
+                )
+                c_np = np.asarray(raw_c, dtype=np.int64).reshape(-1)
+                if c_np.size == umodel.cfg.n_ufeat:
+                    active_ufeat_flags = [bool(x >= int(min_ufeat_count)) for x in c_np.tolist()]
+            unk_mid = vocab.morph_to_id.get(SPECIAL_TOKS[ID_UNK], -1)
+            seeded_mask_d = torch.zeros((vocab.n_morphs,), dtype=torch.bool, device=device)
+            for mid, feat_ids in enumerate(tables["morph_to_feats"]):
+                if mid == 0 or mid == unk_mid:
+                    continue
+                eff_feats = (
+                    [f for f in feat_ids if active_ufeat_flags[f]]
+                    if active_ufeat_flags is not None
+                    else feat_ids
+                )
+                if eff_feats:
+                    seeded_mask_d[mid] = True
+        morph_anchor_w_d = build_morph_anchor_weights(
+            train_morph_counts,
+            anchor_weight=morph_anchor_weight,
+            feature_seeded_mask=seeded_mask_d,
+        ).to(device)
 
     train_net = maybe_compile(net, enabled=compile_model, mode="default", dynamic=True)
     param_groups = build_finetune_param_groups(
@@ -1225,7 +1308,17 @@ def run_finetune(
     curve: list[dict[str, Any]] = []
     t_start = time.perf_counter()
 
+    backbone_params_for_lpft: list[nn.Parameter] = [
+        p for name, p in net.named_parameters() if _is_backbone_param(name)
+    ]
+    backbone_frozen = False
+
     for ep in range(1, epochs + 1):
+        should_freeze_backbone = ep <= lp_ft_warmup_epochs
+        if should_freeze_backbone != backbone_frozen:
+            for p in backbone_params_for_lpft:
+                p.requires_grad = not should_freeze_backbone
+            backbone_frozen = should_freeze_backbone
         net.train()
         epoch_batches = length_bucketed_batches(train_data.sent_lens, batch_size, rng=py_rng)
         ep_loss_t = torch.zeros((), dtype=torch.float32, device=device)
@@ -1251,6 +1344,9 @@ def run_finetune(
             if root_anchor_w_d is not None and init_E_root_d is not None:
                 diff = net.E_root.weight - init_E_root_d
                 loss = loss + (root_anchor_w_d.unsqueeze(-1) * diff.float().pow(2)).sum()
+            if morph_anchor_w_d is not None and init_E_morph_d is not None:
+                mdiff = net.E_morph.weight - init_E_morph_d
+                loss = loss + (morph_anchor_w_d.unsqueeze(-1) * mdiff.float().pow(2)).sum()
             loss.backward()
 
             if freeze_unseen:
@@ -1344,6 +1440,11 @@ def run_finetune(
         "freeze_unseen": freeze_unseen,
         "root_anchor_lambda": root_anchor_lambda,
         "root_anchor_tau": root_anchor_tau,
+        "morph_anchor_weight": float(morph_anchor_weight),
+        "n_morphs_anchored": (
+            int((morph_anchor_w_d > 0).sum().item()) if morph_anchor_w_d is not None else 0
+        ),
+        "lp_ft_warmup_epochs": int(lp_ft_warmup_epochs),
         "leipzig_seed": leipzig_seed,
         "leipzig_overlay": leipzig_overlay if leipzig_seed else None,
         "leipzig_bridge_version": LEIPZIG_BRIDGE_VERSION if leipzig_seed else None,

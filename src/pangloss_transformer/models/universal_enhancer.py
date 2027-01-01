@@ -109,6 +109,7 @@ class UniversalEnhancerConfig:
     qk_norm: bool = False
     use_en: bool = False
     n_roots: int = 0
+    max_delta_roots: int | None = None
     n_upos: int = UPOS_VOCAB_SIZE
     n_ufeat: int = UFEAT_V2_DIM
     n_uslot: int = USLOT_VOCAB_SIZE
@@ -129,8 +130,19 @@ class UniversalEnhancerConfig:
             raise ValueError(f"bundle_flatten_p={self.bundle_flatten_p} must be in [0, 1]")
         if self.n_roots < 0:
             raise ValueError(f"n_roots={self.n_roots} must be >= 0")
+        if self.max_delta_roots is not None and self.max_delta_roots < 0:
+            raise ValueError(
+                f"max_delta_roots={self.max_delta_roots} must be >= 0 or None"
+            )
         if self.norm_eps <= 0.0:
             raise ValueError(f"norm_eps={self.norm_eps} must be > 0")
+
+    @property
+    def n_delta_roots(self) -> int:
+        """Number of trainable ``delta_root`` rows allocated for this configuration."""
+        if self.max_delta_roots is None:
+            return self.n_roots
+        return min(self.n_roots, int(self.max_delta_roots))
 
     def to_enhancer_config(self, **overrides: Any) -> EnhancerConfig:
         """Build the matching ``PGMLM1`` v1-compatible target enhancer configuration."""
@@ -338,7 +350,12 @@ def map_target_readings_to_uv2(
 class UniversalMorphEnhancer(nn.Module):
     """Universal ``PanGloss-U v2`` + LaBSE model sharing the compact enhancer backbone."""
 
-    def __init__(self, cfg: UniversalEnhancerConfig | None = None) -> None:
+    def __init__(
+        self,
+        cfg: UniversalEnhancerConfig | None = None,
+        *,
+        root_freqs: Sequence[float] | np.ndarray | torch.Tensor | None = None,
+    ) -> None:
         super().__init__()
         self.cfg = cfg if cfg is not None else UniversalEnhancerConfig()
         d_model = self.cfg.d_model
@@ -348,10 +365,16 @@ class UniversalMorphEnhancer(nn.Module):
         self.W_sem_64 = nn.Linear(self.cfg.sem_dim, self.cfg.sem_bottleneck, bias=False)
         self.W_sem_out = nn.Linear(self.cfg.sem_bottleneck, d_model, bias=False)
 
-        if self.cfg.n_roots > 0:
-            self.delta_root = nn.Parameter(torch.zeros(self.cfg.n_roots, d_model))
+        n_delta = self.cfg.n_delta_roots
+        if n_delta > 0:
+            self.delta_root = nn.Parameter(torch.zeros(n_delta, d_model))
         else:
             self.register_parameter("delta_root", None)
+        # Non-persistent root_id -> delta_root row map (-1 for tail roots) so
+        # state_dict/export stay identical to uncapped checkpoints.
+        self.register_buffer("_delta_root_map", None, persistent=False)
+        if root_freqs is not None and self.cfg.max_delta_roots is not None:
+            self.set_delta_root_freqs(root_freqs)
 
         # Universal PanGloss-U v2 embedding tables (additive before emb_norm)
         self.E_upos = nn.Embedding(self.cfg.n_upos, d_model, padding_idx=0)
@@ -441,6 +464,57 @@ class UniversalMorphEnhancer(nn.Module):
         keep_p = 1.0 - self.cfg.delta_dropout
         return (torch.rand((n_roots,), device=device, generator=generator) < keep_p).float()
 
+    def set_delta_root_map(self, root_to_delta: torch.Tensor | np.ndarray | Sequence[int]) -> None:
+        """Install a ``(n_roots,)`` lookup mapping root IDs to ``delta_root`` rows (``-1``=tail)."""
+        if self.delta_root is None:
+            self._delta_root_map = None
+            return
+        dev = self.delta_root.device
+        map_t = torch.as_tensor(root_to_delta, dtype=torch.long, device=dev).reshape(-1).clone()
+        if self.cfg.n_roots > 0 and map_t.numel() != self.cfg.n_roots:
+            raise ValueError(
+                f"delta_root_map length {map_t.numel()} != n_roots={self.cfg.n_roots}"
+            )
+        n_delta = self.delta_root.size(0)
+        if map_t.numel() > 0:
+            min_v = int(map_t.min().item())
+            max_v = int(map_t.max().item())
+            if min_v < -1 or max_v >= n_delta:
+                raise ValueError(
+                    f"delta_root_map values must be in [-1, {n_delta - 1}], got [{min_v}, {max_v}]"
+                )
+        self._delta_root_map = map_t
+
+    def set_delta_root_freqs(
+        self, root_freqs: Sequence[float] | np.ndarray | torch.Tensor
+    ) -> torch.Tensor | None:
+        """Assign trainable ``delta_root`` rows to the top-``max_delta_roots`` frequent roots."""
+        if self.delta_root is None or self.cfg.n_roots <= 0:
+            self._delta_root_map = None
+            return None
+        if isinstance(root_freqs, torch.Tensor):
+            freq_np = root_freqs.detach().cpu().to(dtype=torch.float64).numpy().reshape(-1).copy()
+        else:
+            freq_np = np.asarray(root_freqs, dtype=np.float64).reshape(-1).copy()
+        if freq_np.size != self.cfg.n_roots:
+            raise ValueError(
+                f"root_freqs length {freq_np.size} != n_roots={self.cfg.n_roots}"
+            )
+        n_delta = self.delta_root.size(0)
+        if n_delta >= self.cfg.n_roots:
+            self._delta_root_map = None
+            return None
+        # Exclude PAD from consuming a delta_root slot; break ties stably by root ID.
+        if freq_np.size > ID_PAD:
+            freq_np[ID_PAD] = -1.0
+        top_ids = np.argsort(-freq_np, kind="stable")[:n_delta]
+        mapping = np.full((self.cfg.n_roots,), -1, dtype=np.int64)
+        for row_idx, rid in enumerate(top_ids):
+            if freq_np[rid] >= 0.0:
+                mapping[int(rid)] = row_idx
+        self.set_delta_root_map(mapping)
+        return self._delta_root_map
+
     def embed_roots(
         self,
         root_ids: torch.Tensor,
@@ -455,12 +529,23 @@ class UniversalMorphEnhancer(nn.Module):
         base = self.project_sem(v)
         if zero_delta or self.delta_root is None:
             return base
-        delta = F.embedding(root_ids, self.delta_root).to(base.dtype)
-        active = (root_ids != ID_PAD).to(base.dtype).unsqueeze(-1)
+        n_delta = self.delta_root.size(0)
+        if self._delta_root_map is not None:
+            raw_idx = self._delta_root_map[root_ids]
+            in_delta = raw_idx >= 0
+            safe_idx = raw_idx.clamp(min=0, max=n_delta - 1)
+        else:
+            in_delta = (root_ids >= 0) & (root_ids < n_delta)
+            safe_idx = root_ids.clamp(min=0, max=n_delta - 1)
+        delta = F.embedding(safe_idx, self.delta_root).to(base.dtype)
+        active = ((root_ids != ID_PAD) & in_delta).to(base.dtype).unsqueeze(-1)
         if force_zero_roots is not None:
             active = active * (~force_zero_roots[root_ids]).to(base.dtype).unsqueeze(-1)
         if drop_mask is not None:
-            active = active * drop_mask[root_ids].to(base.dtype).unsqueeze(-1)
+            if drop_mask.size(0) == n_delta:
+                active = active * drop_mask[safe_idx].to(base.dtype).unsqueeze(-1)
+            else:
+                active = active * drop_mask[root_ids].to(base.dtype).unsqueeze(-1)
         return base + delta * active
 
     def embed_readings(
@@ -628,6 +713,7 @@ class UniversalMorphEnhancer(nn.Module):
         w_ufeat: float = 1.0,
         active_ufeat_mask: torch.Tensor | None = None,
         ufeat_norm: str = "mean",
+        z_loss_weight: float = 0.0,
         generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute combined sampled-root softmax, UPOS cross-entropy, and UFeat BCE loss.
@@ -636,10 +722,14 @@ class UniversalMorphEnhancer(nn.Module):
         inactive/never-seen atoms are excluded before BCE so their ``ufeat_head``
         weights and biases receive exact zero gradient. ``ufeat_norm`` selects either
         ``"mean"`` (average across active atoms and tokens) or ``"sum"`` (sum across
-        active atoms per token, averaged across masked tokens).
+        active atoms per token, averaged across masked tokens). When
+        ``z_loss_weight > 0``, adds ``z_loss_weight * logsumexp(logits)^2`` to the
+        sampled-root softmax and UPOS head losses.
         """
         if ufeat_norm not in ("mean", "sum"):
             raise ValueError(f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'")
+        if not math.isfinite(z_loss_weight) or z_loss_weight < 0.0:
+            raise ValueError(f"z_loss_weight must be finite and >= 0, got {z_loss_weight}")
         if masked_pos.dtype != torch.bool:
             masked_pos = masked_pos.bool()
         h_m = h[masked_pos]
@@ -662,19 +752,23 @@ class UniversalMorphEnhancer(nn.Module):
                 force_zero_roots=force_zero_roots,
             )
 
-        loss_root = sampler(
-            r_proj,
-            r_tgt,
-            _embed_cand,
-            bias=None,
-            exclude_ids=exclude_ids,
-            k_neg=k_neg,
-            generator=generator,
-        )
+        sampler_kwargs: dict[str, Any] = {
+            "bias": None,
+            "exclude_ids": exclude_ids,
+            "k_neg": k_neg,
+            "generator": generator,
+        }
+        if z_loss_weight > 0.0:
+            sampler_kwargs["z_loss_weight"] = float(z_loss_weight)
+        loss_root = sampler(r_proj, r_tgt, _embed_cand, **sampler_kwargs)
 
         upos_logits = self.upos_head(h_m).float()
-        if (u_tgt != 0).any():
+        upos_valid = u_tgt != 0
+        if upos_valid.any():
             loss_upos = F.cross_entropy(upos_logits, u_tgt, ignore_index=0)
+            if z_loss_weight > 0.0:
+                upos_lse = torch.logsumexp(upos_logits[upos_valid], dim=-1)
+                loss_upos = loss_upos + float(z_loss_weight) * upos_lse.pow(2).mean()
         else:
             loss_upos = upos_logits.sum() * 0.0
 

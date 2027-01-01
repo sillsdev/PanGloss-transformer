@@ -20,6 +20,7 @@ _EXPORTS: dict[str, str] = {
     "_save_pretrain_checkpoint": "pretrain",
     "branchless_pareto_loss": "finetune",
     "build_finetune_param_groups": "finetune",
+    "build_morph_anchor_weights": "finetune",
     "build_non_special_morph_mask": "finetune",
     "build_non_special_root_mask": "finetune",
     "build_root_anchor_weights": "finetune",

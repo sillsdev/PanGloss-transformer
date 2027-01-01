@@ -30,12 +30,13 @@ from ..models.universal_enhancer import (
     UniversalEnhancerConfig,
     UniversalMorphEnhancer,
 )
-from ..models.vocab import SPECIAL_TOKS
+from ..models.vocab import ID_UNK, SPECIAL_TOKS
 from ..schema.pangloss_u_v2 import (
     SCHEMA_DIGEST,
     SCHEMA_VERSION,
     UFEAT_V2_DIM,
     UORD_VOCAB_SIZE,
+    UPOS_TO_ID,
     USLOT_VOCAB_SIZE,
     validate_schema_identity,
 )
@@ -321,10 +322,12 @@ def _save_pretrain_checkpoint(
     scheduler: WSDScheduler,
     step: int,
     sents_seen: int,
+    tokens_seen: int = 0,
     epoch: int,
     shard_cursor: int,
     batch_cursor: int,
     saved_milestones: Sequence[int],
+    saved_wsd_milestones: Sequence[int] = (),
     seed: int,
     py_rng: random.Random,
     data_dir: str,
@@ -348,10 +351,12 @@ def _save_pretrain_checkpoint(
         "scheduler_state": scheduler.state_dict(),
         "step": int(step),
         "sents_seen": int(sents_seen),
+        "tokens_seen": int(tokens_seen),
         "epoch": int(epoch),
         "shard_cursor": int(shard_cursor),
         "batch_cursor": int(batch_cursor),
         "saved_milestones": list(saved_milestones),
+        "saved_wsd_milestones": list(saved_wsd_milestones),
         "seed": int(seed),
         "rng_state_torch": torch.get_rng_state(),
         "rng_state_py": py_rng.getstate(),
@@ -371,6 +376,8 @@ def _save_pretrain_checkpoint(
         payload["uord_counts"] = _normalize_counts(
             uord_counts, n_items=raw_model.cfg.n_uord, name="uord_counts"
         )
+    if raw_model._delta_root_map is not None:
+        payload["delta_root_map"] = raw_model._delta_root_map.detach().cpu()
     if torch.cuda.is_available():
         payload["rng_state_cuda"] = torch.cuda.get_rng_state().cpu()
     if extra:
@@ -396,6 +403,8 @@ def load_universal_checkpoint(
     cfg = UniversalEnhancerConfig(**ckpt["cfg"])
     model = UniversalMorphEnhancer(cfg).to(device)
     model.load_state_dict(ckpt["model_state"], strict=True)
+    if ckpt.get("delta_root_map") is not None:
+        model.set_delta_root_map(ckpt["delta_root_map"])
     return model, ckpt
 
 
@@ -577,12 +586,17 @@ class ShardBatchDataset:
         *,
         device: torch.device,
         mask_prob: float = 0.15,
+        context_noise_prob: float = 0.0,
         max_seq_len: int = 128,
         py_rng: random.Random,
         pad_to_bucket: bool = False,
         fixed_buckets: tuple[int, ...] = (32, 64, 96, 128),
     ) -> dict[str, Any]:
         """Collate a batch of sentences on CPU with zero CUDA synchronization."""
+        if not (0.0 <= context_noise_prob <= 1.0):
+            raise ValueError(
+                f"context_noise_prob={context_noise_prob} must be in [0, 1]"
+            )
         b_sz = len(sent_indices)
         raw_max_t = max(min(self.sent_lens[i], max_seq_len) for i in sent_indices)
         t_b = pad_bucket_len(raw_max_t, fixed_buckets) if pad_to_bucket else raw_max_t
@@ -653,28 +667,35 @@ class ShardBatchDataset:
         non_block = device.type == "cuda"
         if ctx_rids:
             rid_arr = np.asarray(ctx_rids, dtype=np.int64)
+            c_root = self.rd_root_id[rid_arr].astype(np.int64, copy=True)
+            c_upos = self.rd_upos_id[rid_arr].astype(np.int64, copy=True)
+            c_root_upos = self.rd_root_upos_id[rid_arr].astype(np.int64, copy=True)
+            c_aff_feat = self.rd_aff_feat_ids[rid_arr].astype(np.int64, copy=True)
+            c_aff_slot = self.rd_aff_slot[rid_arr].astype(np.int64, copy=True)
+            c_aff_ord = self.rd_aff_ord[rid_arr].astype(np.int64, copy=True)
+            c_aff_mask = self.rd_aff_mask[rid_arr].copy()
+            if context_noise_prob > 0.0:
+                unk_upos = int(UPOS_TO_ID["UNK"])
+                for idx in range(rid_arr.shape[0]):
+                    if py_rng.random() < context_noise_prob:
+                        if py_rng.random() < 0.5:
+                            # Replace unmasked context reading with UNK.
+                            c_root[idx] = ID_UNK
+                            c_upos[idx] = unk_upos
+                            c_root_upos[idx] = unk_upos
+                        # Drop affix features for both UNK-replace and feat-drop modes.
+                        c_aff_feat[idx].fill(-1)
+                        c_aff_slot[idx].fill(0)
+                        c_aff_ord[idx].fill(0)
+                        c_aff_mask[idx].fill(False)
             readings = {
-                "root_id": torch.from_numpy(self.rd_root_id[rid_arr].astype(np.int64)).to(
-                    device, non_blocking=non_block
-                ),
-                "upos_id": torch.from_numpy(self.rd_upos_id[rid_arr].astype(np.int64)).to(
-                    device, non_blocking=non_block
-                ),
-                "root_upos_id": torch.from_numpy(self.rd_root_upos_id[rid_arr].astype(np.int64)).to(
-                    device, non_blocking=non_block
-                ),
-                "aff_feat_ids": torch.from_numpy(self.rd_aff_feat_ids[rid_arr].astype(np.int64)).to(
-                    device, non_blocking=non_block
-                ),
-                "aff_slot": torch.from_numpy(self.rd_aff_slot[rid_arr].astype(np.int64)).to(
-                    device, non_blocking=non_block
-                ),
-                "aff_ord": torch.from_numpy(self.rd_aff_ord[rid_arr].astype(np.int64)).to(
-                    device, non_blocking=non_block
-                ),
-                "aff_mask": torch.from_numpy(self.rd_aff_mask[rid_arr]).to(
-                    device, non_blocking=non_block
-                ),
+                "root_id": torch.from_numpy(c_root).to(device, non_blocking=non_block),
+                "upos_id": torch.from_numpy(c_upos).to(device, non_blocking=non_block),
+                "root_upos_id": torch.from_numpy(c_root_upos).to(device, non_blocking=non_block),
+                "aff_feat_ids": torch.from_numpy(c_aff_feat).to(device, non_blocking=non_block),
+                "aff_slot": torch.from_numpy(c_aff_slot).to(device, non_blocking=non_block),
+                "aff_ord": torch.from_numpy(c_aff_ord).to(device, non_blocking=non_block),
+                "aff_mask": torch.from_numpy(c_aff_mask).to(device, non_blocking=non_block),
             }
             tok_pos = torch.tensor(tok_pos_list, dtype=torch.long).to(
                 device, non_blocking=non_block
@@ -752,6 +773,8 @@ def _run_wsd_training_loop(
     uord_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
     batch_size: int,
     mask_prob: float,
+    context_noise_prob: float = 0.0,
+    z_loss_weight: float = 0.0,
     k_neg: int,
     grad_clip: float,
     w_root: float,
@@ -759,10 +782,12 @@ def _run_wsd_training_loop(
     w_ufeat: float,
     mask_inactive_ufeat: bool = False,
     ufeat_norm: str = "mean",
+    schedule: str = "wsd",
     seed: int,
     py_rng: random.Random,
     start_step: int,
     start_sents: int,
+    start_tokens: int = 0,
     start_epoch: int,
     start_shard_cursor: int,
     start_batch_cursor: int,
@@ -770,6 +795,8 @@ def _run_wsd_training_loop(
     max_steps: int | None,
     milestones: list[int],
     saved_milestones: list[int],
+    wsd_milestones: list[int] | None = None,
+    saved_wsd_milestones: list[int] | None = None,
     out_dir: Path | None,
     out_ckpt: Path | None,
     log_every: int,
@@ -778,6 +805,12 @@ def _run_wsd_training_loop(
 ) -> dict[str, Any]:
     if not (0.0 <= mask_prob <= 1.0):
         raise ValueError(f"mask_prob={mask_prob} must be in [0, 1]")
+    if not (0.0 <= context_noise_prob <= 1.0):
+        raise ValueError(f"context_noise_prob={context_noise_prob} must be in [0, 1]")
+    if not math.isfinite(z_loss_weight) or z_loss_weight < 0.0:
+        raise ValueError(f"z_loss_weight={z_loss_weight} must be finite and >= 0")
+    if schedule not in ("wsd", "cosine"):
+        raise ValueError(f"invalid schedule {schedule!r}; expected 'wsd' or 'cosine'")
     if ufeat_norm not in ("mean", "sum"):
         raise ValueError(f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'")
     active_ufeat_mask: torch.Tensor | None = None
@@ -792,11 +825,15 @@ def _run_wsd_training_loop(
 
     step = int(start_step)
     sents_seen = int(start_sents)
+    tokens_seen = int(start_tokens)
     epoch = int(start_epoch)
     shard_cursor = int(start_shard_cursor)
     batch_cursor = int(start_batch_cursor)
     milestones_done = list(saved_milestones)
     milestone_paths: list[str] = []
+    wsd_milestones_sorted = sorted(set(int(m) for m in (wsd_milestones or [])))
+    wsd_milestones_done = list(saved_wsd_milestones or [])
+    wsd_milestone_paths: list[str] = []
 
     steps_run = 0
     sents_run = 0
@@ -850,6 +887,7 @@ def _run_wsd_training_loop(
                 idx_chunk,
                 device=device,
                 mask_prob=mask_prob,
+                context_noise_prob=context_noise_prob,
                 max_seq_len=model.cfg.max_seq_len,
                 py_rng=py_rng,
                 pad_to_bucket=compile_model,
@@ -892,6 +930,7 @@ def _run_wsd_training_loop(
                     w_ufeat=w_ufeat,
                     active_ufeat_mask=active_ufeat_mask,
                     ufeat_norm=ufeat_norm,
+                    z_loss_weight=z_loss_weight,
                 )
                 loss = losses["loss"]
 
@@ -910,6 +949,7 @@ def _run_wsd_training_loop(
             bs_actual = len(idx_chunk)
             sents_seen += bs_actual
             sents_run += bs_actual
+            tokens_seen += sum(min(shard.sent_lens[i], model.cfg.max_seq_len) for i in idx_chunk)
             if bi == len(batches) - 1:
                 next_shard_cursor = shard_cursor + 1
                 next_batch_cursor = 0
@@ -949,20 +989,52 @@ def _run_wsd_training_loop(
                             scheduler=scheduler,
                             step=step,
                             sents_seen=sents_seen,
+                            tokens_seen=tokens_seen,
                             epoch=epoch,
                             shard_cursor=next_shard_cursor,
                             batch_cursor=next_batch_cursor,
                             saved_milestones=milestones_done,
+                            saved_wsd_milestones=wsd_milestones_done,
                             seed=seed,
                             py_rng=py_rng,
                             data_dir=data_dir,
                             ufeat_counts=ufeat_counts,
                             uslot_counts=uslot_counts,
                             uord_counts=uord_counts,
-                            metrics={"lr_scale": last_lr_scale},
+                            metrics={"lr_scale": last_lr_scale, "tokens_seen": tokens_seen},
                             extra=extra_meta,
                         )
                         milestone_paths.append(str(mp))
+
+            if out_dir is not None and wsd_milestones_sorted:
+                for tm in wsd_milestones_sorted:
+                    if tokens_seen >= tm and tm not in wsd_milestones_done:
+                        wsd_milestones_done.append(tm)
+                        mp = out_dir / f"stable_tok_{tm}.pt"
+                        _save_pretrain_checkpoint(
+                            mp,
+                            phase=phase,
+                            model=model,
+                            optimizer=optimizer,
+                            scheduler=scheduler,
+                            step=step,
+                            sents_seen=sents_seen,
+                            tokens_seen=tokens_seen,
+                            epoch=epoch,
+                            shard_cursor=next_shard_cursor,
+                            batch_cursor=next_batch_cursor,
+                            saved_milestones=milestones_done,
+                            saved_wsd_milestones=wsd_milestones_done,
+                            seed=seed,
+                            py_rng=py_rng,
+                            data_dir=data_dir,
+                            ufeat_counts=ufeat_counts,
+                            uslot_counts=uslot_counts,
+                            uord_counts=uord_counts,
+                            metrics={"lr_scale": last_lr_scale, "tokens_seen": tokens_seen},
+                            extra=extra_meta,
+                        )
+                        wsd_milestone_paths.append(str(mp))
 
         if exhausted_shard:
             shard_cursor += 1
@@ -977,11 +1049,13 @@ def _run_wsd_training_loop(
     wall_s = round(time.perf_counter() - t0, 3)
     metrics: dict[str, Any] = {
         "phase": phase,
+        "schedule": schedule,
         "scheduler_phase": scheduler.phase,
         "step": step,
         "steps_run": steps_run,
         "sents_seen": sents_seen,
         "sents_run": sents_run,
+        "tokens_seen": tokens_seen,
         "epoch": epoch,
         "shard_cursor": shard_cursor,
         "batch_cursor": batch_cursor,
@@ -993,10 +1067,14 @@ def _run_wsd_training_loop(
         "final_lrs": [round(float(pg["lr"]), 10) for pg in optimizer.param_groups],
         "wall_s": wall_s,
         "milestones_saved": milestone_paths,
+        "wsd_milestones_saved": wsd_milestone_paths,
         "has_ufeat_counts": ufeat_counts is not None,
         "has_uslot_counts": uslot_counts is not None,
         "has_uord_counts": uord_counts is not None,
         "mask_prob": float(mask_prob),
+        "context_noise_prob": float(context_noise_prob),
+        "z_loss_weight": float(z_loss_weight),
+        "max_delta_roots": model.cfg.max_delta_roots,
         "mask_inactive_ufeat": bool(mask_inactive_ufeat),
         "ufeat_norm": ufeat_norm,
         "qk_norm": bool(model.cfg.qk_norm),
@@ -1011,10 +1089,12 @@ def _run_wsd_training_loop(
             scheduler=scheduler,
             step=step,
             sents_seen=sents_seen,
+            tokens_seen=tokens_seen,
             epoch=epoch,
             shard_cursor=shard_cursor,
             batch_cursor=batch_cursor,
             saved_milestones=milestones_done,
+            saved_wsd_milestones=wsd_milestones_done,
             seed=seed,
             py_rng=py_rng,
             data_dir=data_dir,
@@ -1047,14 +1127,18 @@ def run_pretrain(
     dropout: float = 0.1,
     delta_dropout: float = 0.30,
     delta_wd: float = 1.0,
+    max_delta_roots: int | None = None,
     bundle_flatten_p: float = 0.30,
     qk_norm: bool = False,
     lr: float = 3e-4,
     weight_decay: float = 0.01,
     warmup_steps: int = 2000,
     min_lr_ratio: float = 0.08,
+    schedule: str = "wsd",
     batch_size: int = 64,
     mask_prob: float = 0.15,
+    context_noise_prob: float = 0.0,
+    z_loss_weight: float = 0.0,
     k_neg: int = 4096,
     grad_clip: float = 1.0,
     w_root: float = 1.0,
@@ -1065,13 +1149,16 @@ def run_pretrain(
     max_sents: int | None = None,
     max_steps: int | None = None,
     milestones: list[int] | None = None,
+    wsd_milestones: Sequence[int] | None = None,
     log_every: int = 100,
     seed: int = 42,
     compile_model: bool = False,
     inductor_cache_dir: str | None = None,
     device_str: str | None = None,
 ) -> dict[str, Any]:
-    """Pretrain ``UniversalMorphEnhancer`` on ``PanGloss-U v2`` shards (WSD plateau)."""
+    """Pretrain ``UniversalMorphEnhancer`` on ``PanGloss-U v2`` shards (WSD or cosine)."""
+    if schedule not in ("wsd", "cosine"):
+        raise ValueError(f"invalid schedule {schedule!r}; expected 'wsd' or 'cosine'")
     enable_fast_cuda(inductor_cache_dir=inductor_cache_dir)
     device = _resolve_device(device_str)
     is_cuda = device.type == "cuda"
@@ -1113,10 +1200,12 @@ def run_pretrain(
         scheduler.load_state_dict(ckpt["scheduler_state"])
         start_step = int(ckpt["step"])
         start_sents = int(ckpt["sents_seen"])
+        start_tokens = int(ckpt.get("tokens_seen", 0))
         start_epoch = int(ckpt.get("epoch", 0))
         start_shard_cursor = int(ckpt.get("shard_cursor", 0))
         start_batch_cursor = int(ckpt.get("batch_cursor", 0))
         saved_milestones = list(ckpt.get("saved_milestones", []))
+        saved_wsd_milestones = list(ckpt.get("saved_wsd_milestones", []))
         seed = int(ckpt.get("seed", seed))
         py_rng = random.Random(seed)
         if "rng_state_py" in ckpt:
@@ -1158,23 +1247,44 @@ def run_pretrain(
             max_seq_len=max_seq_len,
             qk_norm=qk_norm,
             n_roots=n_roots,
+            max_delta_roots=max_delta_roots,
         )
-        model = UniversalMorphEnhancer(cfg).to(device)
+        model = UniversalMorphEnhancer(cfg, root_freqs=freqs).to(device)
         optimizer = _make_adamw(
             model.param_groups(lr=lr, weight_decay=weight_decay), is_cuda=is_cuda
         )
-        scheduler = WSDScheduler(
-            optimizer,
-            warmup_steps=warmup_steps,
-            min_lr_ratio=min_lr_ratio,
-            decay_start_step=None,
-        )
+        if schedule == "cosine":
+            if max_steps is not None:
+                total_steps = max(1, int(max_steps))
+            elif max_sents is not None:
+                total_steps = max(1, int(math.ceil(int(max_sents) / max(1, int(batch_size)))))
+            else:
+                raise ValueError(
+                    "schedule='cosine' requires max_steps or max_sents to determine decay length"
+                )
+            scheduler = WSDScheduler(
+                optimizer,
+                warmup_steps=warmup_steps,
+                min_lr_ratio=min_lr_ratio,
+                decay_style="cosine",
+                decay_start_step=warmup_steps,
+                decay_steps=max(1, total_steps - warmup_steps),
+            )
+        else:
+            scheduler = WSDScheduler(
+                optimizer,
+                warmup_steps=warmup_steps,
+                min_lr_ratio=min_lr_ratio,
+                decay_start_step=None,
+            )
         start_step = 0
         start_sents = 0
+        start_tokens = 0
         start_epoch = 0
         start_shard_cursor = 0
         start_batch_cursor = 0
         saved_milestones = []
+        saved_wsd_milestones = []
         computed = compute_shard_counts(
             data_dir,
             n_ufeat=model.cfg.n_ufeat,
@@ -1203,6 +1313,8 @@ def run_pretrain(
         uord_counts=uord_counts,
         batch_size=batch_size,
         mask_prob=mask_prob,
+        context_noise_prob=context_noise_prob,
+        z_loss_weight=z_loss_weight,
         k_neg=eff_k_neg,
         grad_clip=grad_clip,
         w_root=w_root,
@@ -1210,10 +1322,12 @@ def run_pretrain(
         w_ufeat=w_ufeat,
         mask_inactive_ufeat=mask_inactive_ufeat,
         ufeat_norm=ufeat_norm,
+        schedule=schedule,
         seed=seed,
         py_rng=py_rng,
         start_step=start_step,
         start_sents=start_sents,
+        start_tokens=start_tokens,
         start_epoch=start_epoch,
         start_shard_cursor=start_shard_cursor,
         start_batch_cursor=start_batch_cursor,
@@ -1221,6 +1335,8 @@ def run_pretrain(
         max_steps=max_steps,
         milestones=list(milestones or []),
         saved_milestones=saved_milestones,
+        wsd_milestones=list(wsd_milestones or []),
+        saved_wsd_milestones=saved_wsd_milestones,
         out_dir=out_d,
         out_ckpt=final_ckpt,
         log_every=log_every,
@@ -1241,6 +1357,8 @@ def run_cooldown(
     min_lr_ratio: float = 0.08,
     batch_size: int = 64,
     mask_prob: float = 0.15,
+    context_noise_prob: float = 0.0,
+    z_loss_weight: float = 0.0,
     k_neg: int = 4096,
     grad_clip: float = 1.0,
     w_root: float = 1.0,
@@ -1366,6 +1484,8 @@ def run_cooldown(
         uord_counts=uord_counts,
         batch_size=batch_size,
         mask_prob=mask_prob,
+        context_noise_prob=context_noise_prob,
+        z_loss_weight=z_loss_weight,
         k_neg=eff_k_neg,
         grad_clip=grad_clip,
         w_root=w_root,
@@ -1373,10 +1493,12 @@ def run_cooldown(
         w_ufeat=w_ufeat,
         mask_inactive_ufeat=mask_inactive_ufeat,
         ufeat_norm=ufeat_norm,
+        schedule="wsd",
         seed=seed,
         py_rng=py_rng,
         start_step=parent_step,
         start_sents=parent_sents_seen,
+        start_tokens=int(ckpt.get("tokens_seen", 0)),
         start_epoch=int(ckpt.get("epoch", 0)),
         start_shard_cursor=int(ckpt.get("shard_cursor", 0)),
         start_batch_cursor=int(ckpt.get("batch_cursor", 0)),
@@ -1384,6 +1506,8 @@ def run_cooldown(
         max_steps=decay_steps,
         milestones=[],
         saved_milestones=list(ckpt.get("saved_milestones", [])),
+        wsd_milestones=[],
+        saved_wsd_milestones=list(ckpt.get("saved_wsd_milestones", [])),
         out_dir=None,
         out_ckpt=dst_p,
         log_every=log_every,
@@ -1422,14 +1546,18 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--dropout", type=float, default=0.1)
     p_pre.add_argument("--delta-dropout", type=float, default=0.30)
     p_pre.add_argument("--delta-wd", type=float, default=1.0)
+    p_pre.add_argument("--max-delta-roots", type=int, default=None)
     p_pre.add_argument("--bundle-flatten-p", type=float, default=0.30)
     p_pre.add_argument("--qk-norm", action="store_true")
     p_pre.add_argument("--lr", type=float, default=3e-4)
     p_pre.add_argument("--weight-decay", type=float, default=0.01)
     p_pre.add_argument("--warmup-steps", type=int, default=2000)
     p_pre.add_argument("--min-lr-ratio", type=float, default=0.08)
+    p_pre.add_argument("--schedule", choices=["wsd", "cosine"], default="wsd")
     p_pre.add_argument("--batch-size", type=int, default=64)
     p_pre.add_argument("--mask-prob", type=float, default=0.15)
+    p_pre.add_argument("--context-noise-prob", type=float, default=0.0)
+    p_pre.add_argument("--z-loss-weight", type=float, default=0.0)
     p_pre.add_argument("--k-neg", type=int, default=4096)
     p_pre.add_argument("--grad-clip", type=float, default=1.0)
     p_pre.add_argument("--w-root", type=float, default=1.0)
@@ -1440,6 +1568,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--max-sents", type=int, default=None)
     p_pre.add_argument("--max-steps", type=int, default=None)
     p_pre.add_argument("--milestones", type=str, default="250000,1000000,5000000")
+    p_pre.add_argument("--wsd-milestones", type=str, default="")
     p_pre.add_argument("--log-every", type=int, default=100)
     p_pre.add_argument("--seed", type=int, default=42)
     p_pre.add_argument("--compile", action="store_true")
@@ -1458,6 +1587,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cool.add_argument("--min-lr-ratio", type=float, default=0.08)
     p_cool.add_argument("--batch-size", type=int, default=64)
     p_cool.add_argument("--mask-prob", type=float, default=0.15)
+    p_cool.add_argument("--context-noise-prob", type=float, default=0.0)
+    p_cool.add_argument("--z-loss-weight", type=float, default=0.0)
     p_cool.add_argument("--k-neg", type=int, default=4096)
     p_cool.add_argument("--grad-clip", type=float, default=1.0)
     p_cool.add_argument("--w-root", type=float, default=1.0)
@@ -1493,14 +1624,18 @@ def main(argv: list[str] | None = None) -> int:
             dropout=args.dropout,
             delta_dropout=args.delta_dropout,
             delta_wd=args.delta_wd,
+            max_delta_roots=args.max_delta_roots,
             bundle_flatten_p=args.bundle_flatten_p,
             qk_norm=args.qk_norm,
             lr=args.lr,
             weight_decay=args.weight_decay,
             warmup_steps=args.warmup_steps,
             min_lr_ratio=args.min_lr_ratio,
+            schedule=args.schedule,
             batch_size=args.batch_size,
             mask_prob=args.mask_prob,
+            context_noise_prob=args.context_noise_prob,
+            z_loss_weight=args.z_loss_weight,
             k_neg=args.k_neg,
             grad_clip=args.grad_clip,
             w_root=args.w_root,
@@ -1511,6 +1646,7 @@ def main(argv: list[str] | None = None) -> int:
             max_sents=args.max_sents,
             max_steps=args.max_steps,
             milestones=_parse_int_list(args.milestones),
+            wsd_milestones=_parse_int_list(args.wsd_milestones),
             log_every=args.log_every,
             seed=args.seed,
             compile_model=args.compile,
@@ -1530,6 +1666,8 @@ def main(argv: list[str] | None = None) -> int:
             min_lr_ratio=args.min_lr_ratio,
             batch_size=args.batch_size,
             mask_prob=args.mask_prob,
+            context_noise_prob=args.context_noise_prob,
+            z_loss_weight=args.z_loss_weight,
             k_neg=args.k_neg,
             grad_clip=args.grad_clip,
             w_root=args.w_root,
