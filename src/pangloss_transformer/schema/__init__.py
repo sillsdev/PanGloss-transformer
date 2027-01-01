@@ -9,6 +9,8 @@ from .leipzig_uv2 import (
     parse_leipzig_gloss,
 )
 from .pangloss_u_v2 import (
+    SCHEMA_DIGEST,
+    SCHEMA_VERSION,
     UFEAT_V2,
     UFEAT_V2_DIM,
     UFEAT_V2_INDEX,
@@ -37,6 +39,7 @@ from .pangloss_u_v2 import (
     MorphElem,
     PanGlossUV2Inventory,
     UV2Token,
+    compute_schema_digest,
     encode_analysis_to_uv2,
     flatten_to_unordered_bundle,
     has_guid,
@@ -46,11 +49,14 @@ from .pangloss_u_v2 import (
     map_smor_to_uv2,
     map_ud_to_uv2,
     ud_feats_to_ufeat_ids,
+    validate_schema_identity,
 )
 
 __all__ = [
     "LEIPZIG_ATOMS_V1",
     "LEIPZIG_BRIDGE_VERSION",
+    "SCHEMA_DIGEST",
+    "SCHEMA_VERSION",
     "LeipzigMappingReport",
     "LeipzigParseResult",
     "MorphElem",
@@ -81,6 +87,7 @@ __all__ = [
     "USLOT_TO_ID",
     "USLOT_VOCAB_SIZE",
     "UV2Token",
+    "compute_schema_digest",
     "encode_analysis_to_uv2",
     "flatten_to_unordered_bundle",
     "has_guid",
@@ -92,4 +99,5 @@ __all__ = [
     "map_ud_to_uv2",
     "parse_leipzig_gloss",
     "ud_feats_to_ufeat_ids",
+    "validate_schema_identity",
 ]

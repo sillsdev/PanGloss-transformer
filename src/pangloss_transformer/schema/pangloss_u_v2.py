@@ -25,6 +25,7 @@ Canonical vocabularies (zero raw GUIDs/UUIDs ever):
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Sequence
@@ -237,6 +238,36 @@ assert 80 <= UFEAT_V2_DIM <= 84
 assert USLOT_VOCAB_SIZE == 13
 assert UORD_VOCAB_SIZE == 11
 assert all(not has_guid(x) for x in UPOS_VOCAB + UFEAT_V2 + USLOT_12 + UORD_11)
+
+SCHEMA_VERSION: str = "pangloss-u-v2.0"
+
+
+def compute_schema_digest() -> str:
+    """Return a deterministic SHA-256 digest of the canonical PanGloss-U v2 vocabularies."""
+    payload = [list(UPOS_VOCAB), list(UFEAT_V2), list(USLOT_12), list(UORD_11)]
+    encoded = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
+SCHEMA_DIGEST: str = compute_schema_digest()
+
+
+def validate_schema_identity(
+    schema_version: str | None,
+    schema_digest: str | None,
+    *,
+    context: str = "",
+) -> None:
+    """Fail fast when a shard, manifest, or checkpoint schema disagrees with this build."""
+    prefix = f"{context}: " if context else ""
+    if schema_version is not None and schema_version != SCHEMA_VERSION:
+        raise ValueError(
+            f"{prefix}schema_version mismatch: got {schema_version!r}, expected {SCHEMA_VERSION!r}"
+        )
+    if schema_digest is not None and schema_digest != SCHEMA_DIGEST:
+        raise ValueError(
+            f"{prefix}schema_digest mismatch: got {schema_digest!r}, expected {SCHEMA_DIGEST!r}"
+        )
 
 
 # ---------------------------------------------------------------------------------------------

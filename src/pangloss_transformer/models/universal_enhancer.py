@@ -106,6 +106,7 @@ class UniversalEnhancerConfig:
     max_affix: int = MAX_AFFIX_DEFAULT
     rope_base: float = 10000.0
     norm_eps: float = DEFAULT_NORM_EPS
+    qk_norm: bool = False
     use_en: bool = False
     n_roots: int = 0
     n_upos: int = UPOS_VOCAB_SIZE
@@ -145,7 +146,7 @@ class UniversalEnhancerConfig:
             "norm_eps": self.norm_eps,
             "tie_root_out": True,
             "factored_cond": True,
-            "qk_norm": False,
+            "qk_norm": self.qk_norm,
             "qwen_gate": "none",
             "diff_v2": "none",
         }
@@ -625,9 +626,18 @@ class UniversalMorphEnhancer(nn.Module):
         w_root: float = 1.0,
         w_upos: float = 1.0,
         w_ufeat: float = 1.0,
+        active_ufeat_mask: torch.Tensor | None = None,
+        ufeat_norm: str = "mean",
         generator: torch.Generator | None = None,
     ) -> dict[str, torch.Tensor]:
-        """Compute combined sampled-root softmax, UPOS cross-entropy, and UFeat BCE loss."""
+        """Compute combined sampled-root softmax, UPOS cross-entropy, and UFeat BCE loss.
+
+        When ``active_ufeat_mask`` (bool tensor of shape ``(n_ufeat,)``) is provided,
+        inactive/never-seen atoms are excluded before BCE so their ``ufeat_head``
+        weights and biases receive exact zero gradient. ``ufeat_norm`` selects either
+        ``"mean"`` (average across active atoms and tokens) or ``"sum"`` (sum across
+        active atoms per token, averaged across masked tokens).
+        """
         if masked_pos.dtype != torch.bool:
             masked_pos = masked_pos.bool()
         h_m = h[masked_pos]
@@ -667,7 +677,36 @@ class UniversalMorphEnhancer(nn.Module):
             loss_upos = upos_logits.sum() * 0.0
 
         ufeat_logits = self.ufeat_head(h_m).float()
-        loss_ufeat = F.binary_cross_entropy_with_logits(ufeat_logits, f_tgt)
+        if active_ufeat_mask is not None:
+            mask_t = active_ufeat_mask.to(device=ufeat_logits.device, dtype=torch.bool)
+            if mask_t.shape != (self.cfg.n_ufeat,):
+                raise ValueError(
+                    f"active_ufeat_mask shape {tuple(mask_t.shape)} != ({self.cfg.n_ufeat},)"
+                )
+            if not mask_t.any():
+                loss_ufeat = ufeat_logits.sum() * 0.0
+            else:
+                bce_active = F.binary_cross_entropy_with_logits(
+                    ufeat_logits[:, mask_t], f_tgt[:, mask_t], reduction="none"
+                )
+                if ufeat_norm == "mean":
+                    loss_ufeat = bce_active.mean()
+                elif ufeat_norm == "sum":
+                    loss_ufeat = bce_active.sum(dim=-1).mean()
+                else:
+                    raise ValueError(
+                        f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'"
+                    )
+        else:
+            if ufeat_norm == "mean":
+                loss_ufeat = F.binary_cross_entropy_with_logits(ufeat_logits, f_tgt)
+            elif ufeat_norm == "sum":
+                bce = F.binary_cross_entropy_with_logits(ufeat_logits, f_tgt, reduction="none")
+                loss_ufeat = bce.sum(dim=-1).mean()
+            else:
+                raise ValueError(
+                    f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'"
+                )
 
         loss = w_root * loss_root + w_upos * loss_upos + w_ufeat * loss_ufeat
         return {
@@ -839,6 +878,11 @@ def collapse_to_target_enhancer(
         target.blocks[i].load_state_dict(blk.state_dict())
         target.blocks[i].norm1.eps = universal_model.cfg.norm_eps
         target.blocks[i].norm2.eps = universal_model.cfg.norm_eps
+        if universal_model.cfg.qk_norm:
+            if target.blocks[i].self_attn.q_norm is not None:
+                target.blocks[i].self_attn.q_norm.eps = universal_model.cfg.norm_eps
+            if target.blocks[i].self_attn.k_norm is not None:
+                target.blocks[i].self_attn.k_norm.eps = universal_model.cfg.norm_eps
 
     # 3. Initialize target factored heads from universal heads
     target.pos_head.weight.copy_(universal_model.upos_head.weight[pos_idx])

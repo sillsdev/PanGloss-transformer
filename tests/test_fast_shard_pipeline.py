@@ -18,8 +18,13 @@ from pangloss_transformer import cli  # noqa: E402
 from pangloss_transformer.corpus.manifest import compute_file_sha256  # noqa: E402
 from pangloss_transformer.corpus.registry import CorpusConfigError, ExcludePolicy  # noqa: E402
 from pangloss_transformer.fast_parse.pipeline import (  # noqa: E402
+    ROOT_BOS_ID,
+    ROOT_EOS_ID,
+    ROOT_MASK_ID,
+    ROOT_PAD_ID,
     ROOT_SPECIAL_TOKENS,
     ROOT_UNK_ID,
+    ROOT_UNPARSED_ID,
     AnnotatedLangData,
     _annotate_with_spacy_gpu,
     _pack_shard_tensors,
@@ -37,13 +42,25 @@ from pangloss_transformer.fast_parse.spacy_exact_gpu import (  # noqa: E402
     DEFAULT_HASH_SEEDS,
     DEFAULT_TABLE_ROWS,
 )
+from pangloss_transformer.models.vocab import (  # noqa: E402
+    ID_BOS,
+    ID_EOS,
+    ID_MASK,
+    ID_PAD,
+    ID_UNK,
+    ID_UNPARSED,
+    SPECIAL_TOKS,
+)
 from pangloss_transformer.schema.pangloss_u_v2 import (  # noqa: E402
+    SCHEMA_DIGEST,
+    SCHEMA_VERSION,
     UFEAT_V2_DIM,
     UORD_VOCAB_SIZE,
     UPOS_TO_ID,
     UPOS_VOCAB_SIZE,
     USLOT_VOCAB_SIZE,
     has_guid,
+    map_ud_to_uv2,
     ud_feats_to_ufeat_ids,
 )
 
@@ -130,6 +147,32 @@ def test_vectorized_morph_lookup_matches_ud_mapper_exactly() -> None:
     assert e_upos.shape == (0,)
     assert e_ufeat.shape == (0,)
     assert np.array_equal(e_off, np.zeros(1, dtype=np.int64))
+
+    # v2 slot-grouped lookup preserves MorphElem slots, order buckets, and CSR invariants.
+    (
+        v2_upos,
+        v2_ufeat,
+        v2_uoff,
+        v2_aoff,
+        v2_slot,
+        v2_ord,
+        v2_afoff,
+    ) = table.map_classes_v2(cls_ids)
+    assert np.array_equal(v2_upos, got_upos)
+    assert np.array_equal(v2_afoff[v2_aoff], v2_uoff)
+    for i, cid in enumerate(cls_ids.tolist()):
+        tok_ref = map_ud_to_uv2(pos_list[cid], feats_list[cid])
+        a0, a1 = int(v2_aoff[i]), int(v2_aoff[i + 1])
+        got_elems = [
+            (
+                int(v2_slot[a]),
+                int(v2_ord[a]),
+                tuple(int(x) for x in v2_ufeat[int(v2_afoff[a]) : int(v2_afoff[a + 1])]),
+            )
+            for a in range(a0, a1)
+        ]
+        ref_elems = [(m.slot_id(), m.ord_bucket, m.feat_ids()) for m in tok_ref.morphs]
+        assert got_elems == ref_elems
 
     # Out-of-bounds class ID raises IndexError.
     with pytest.raises(IndexError, match="out of bounds"):
@@ -305,7 +348,17 @@ def test_end_to_end_synthetic_shards_vocab_and_manifest(tmp_path: Path) -> None:
     # Verify root_vocab.json structure, 6 reserved specials, min_root_freq, and zero GUIDs.
     vocab_doc = json.loads(res_a.root_vocab_path.read_text(encoding="utf-8"))
     assert vocab_doc["format"] == "pg-uv2-root-vocab-v1"
-    assert tuple(vocab_doc["special_tokens"]) == ROOT_SPECIAL_TOKENS
+    assert vocab_doc["schema_version"] == SCHEMA_VERSION
+    assert vocab_doc["schema_digest"] == SCHEMA_DIGEST
+    assert tuple(vocab_doc["special_tokens"]) == ROOT_SPECIAL_TOKENS == SPECIAL_TOKS
+    assert (ROOT_PAD_ID, ROOT_UNK_ID, ROOT_MASK_ID, ROOT_UNPARSED_ID, ROOT_BOS_ID, ROOT_EOS_ID) == (
+        ID_PAD,
+        ID_UNK,
+        ID_MASK,
+        ID_UNPARSED,
+        ID_BOS,
+        ID_EOS,
+    )
     assert len(ROOT_SPECIAL_TOKENS) == 6
     token_to_id = vocab_doc["token_to_id"]
     for idx, tok in enumerate(ROOT_SPECIAL_TOKENS):
@@ -320,6 +373,11 @@ def test_end_to_end_synthetic_shards_vocab_and_manifest(tmp_path: Path) -> None:
     # Verify manifest.json checksums, counts, and absence of private absolute paths.
     manifest = json.loads(res_a.manifest_path.read_text(encoding="utf-8"))
     assert manifest["format"] == "pg-uv2-shard-manifest-v1"
+    assert manifest["shard_format"] == "pg-uv2-shard-v2"
+    assert manifest["schema_version"] == SCHEMA_VERSION
+    assert manifest["schema_digest"] == SCHEMA_DIGEST
+    assert manifest["schema"]["version"] == SCHEMA_VERSION
+    assert manifest["schema"]["digest"] == SCHEMA_DIGEST
     assert manifest["schema"]["upos_vocab_size"] == UPOS_VOCAB_SIZE
     assert manifest["schema"]["ufeat_dim"] == UFEAT_V2_DIM
     assert manifest["schema"]["uslot_vocab_size"] == USLOT_VOCAB_SIZE
@@ -332,47 +390,82 @@ def test_end_to_end_synthetic_shards_vocab_and_manifest(tmp_path: Path) -> None:
     total_sents = 0
     total_toks = 0
     total_ufeat = 0
+    total_aff = 0
     shard_sizes: list[int] = []
     for entry, shard_path in zip(manifest["shards"], res_a.shard_paths, strict=True):
         assert entry["filename"] == shard_path.name
         assert entry["sha256"] == compute_file_sha256(shard_path)
 
         tensors, meta = read_safetensors_pure(shard_path, return_metadata=True)
-        assert meta["format"] == "pg-uv2-shard-v1"
+        assert meta["format"] == "pg-uv2-shard-v2"
+        assert meta["schema_version"] == SCHEMA_VERSION
+        assert meta["schema_digest"] == SCHEMA_DIGEST
         assert set(tensors.keys()) == {
             "root_ids",
             "upos_ids",
+            "root_upos_ids",
             "ufeat_ids",
             "ufeat_offsets",
+            "aff_offsets",
+            "aff_slot_ids",
+            "aff_ord_ids",
+            "aff_feat_offsets",
             "sent_offsets",
             "lang_ids",
         }
         root_ids = tensors["root_ids"]
         upos_ids = tensors["upos_ids"]
+        root_upos_ids = tensors["root_upos_ids"]
         ufeat_ids = tensors["ufeat_ids"]
         ufeat_offsets = tensors["ufeat_offsets"]
+        aff_offsets = tensors["aff_offsets"]
+        aff_slot_ids = tensors["aff_slot_ids"]
+        aff_ord_ids = tensors["aff_ord_ids"]
+        aff_feat_offsets = tensors["aff_feat_offsets"]
         sent_offsets = tensors["sent_offsets"]
         lang_ids = tensors["lang_ids"]
 
         assert root_ids.dtype == np.int32
         assert upos_ids.dtype == np.int32
+        assert root_upos_ids.dtype == np.int32
         assert ufeat_ids.dtype == np.uint8
         assert ufeat_offsets.dtype == np.int64
+        assert aff_offsets.dtype == np.int64
+        assert aff_slot_ids.dtype == np.uint8
+        assert aff_ord_ids.dtype == np.uint8
+        assert aff_feat_offsets.dtype == np.int64
         assert sent_offsets.dtype == np.int64
         assert lang_ids.dtype == np.int32
 
         n_sents = int(lang_ids.shape[0])
         n_toks = int(root_ids.shape[0])
+        n_aff = int(aff_slot_ids.shape[0])
         assert sent_offsets.shape == (n_sents + 1,)
         assert int(sent_offsets[0]) == 0
         assert int(sent_offsets[-1]) == n_toks
         assert np.all(np.diff(sent_offsets) >= 0)
 
         assert upos_ids.shape == (n_toks,)
+        assert root_upos_ids.shape == (n_toks,)
         assert ufeat_offsets.shape == (n_toks + 1,)
         assert int(ufeat_offsets[0]) == 0
         assert int(ufeat_offsets[-1]) == int(ufeat_ids.shape[0])
         assert np.all(np.diff(ufeat_offsets) >= 0)
+
+        assert aff_offsets.shape == (n_toks + 1,)
+        assert int(aff_offsets[0]) == 0
+        assert int(aff_offsets[-1]) == n_aff
+        assert np.all(np.diff(aff_offsets) >= 0)
+        assert aff_ord_ids.shape == (n_aff,)
+        assert aff_feat_offsets.shape == (n_aff + 1,)
+        assert int(aff_feat_offsets[0]) == 0
+        assert int(aff_feat_offsets[-1]) == int(ufeat_ids.shape[0])
+        assert np.all(np.diff(aff_feat_offsets) >= 0)
+        assert np.array_equal(aff_feat_offsets[aff_offsets], ufeat_offsets)
+        if n_aff > 0:
+            assert int(aff_slot_ids.min()) >= 1
+            assert int(aff_slot_ids.max()) < USLOT_VOCAB_SIZE
+            assert int(aff_ord_ids.max()) < UORD_VOCAB_SIZE
 
         assert int(root_ids.min()) >= 0
         assert int(root_ids.max()) < len(token_to_id)
@@ -386,10 +479,12 @@ def test_end_to_end_synthetic_shards_vocab_and_manifest(tmp_path: Path) -> None:
         assert entry["n_sents"] == n_sents
         assert entry["n_tokens"] == n_toks
         assert entry["n_ufeat"] == int(ufeat_ids.shape[0])
+        assert entry["n_aff"] == n_aff
         shard_sizes.append(n_sents)
         total_sents += n_sents
         total_toks += n_toks
         total_ufeat += int(ufeat_ids.shape[0])
+        total_aff += n_aff
 
     assert max(shard_sizes) - min(shard_sizes) <= 1
     assert total_sents == manifest["totals"]["n_sents"] == len(en_lines) + len(de_lines) + len(
@@ -397,6 +492,8 @@ def test_end_to_end_synthetic_shards_vocab_and_manifest(tmp_path: Path) -> None:
     )
     assert total_toks == manifest["totals"]["n_tokens"]
     assert total_ufeat == manifest["totals"]["n_ufeat"]
+    assert total_aff == manifest["totals"]["n_aff"]
+    assert total_aff > 0
     assert manifest["root_vocab"]["oov_tokens"] >= 1
     assert ROOT_UNK_ID == 1
 

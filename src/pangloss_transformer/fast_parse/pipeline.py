@@ -58,7 +58,18 @@ from pangloss_transformer.fast_parse.rust_frontend import (
 from pangloss_transformer.fast_parse.rust_frontend import (
     write_safetensors_pure as _write_safetensors_pure,
 )
+from pangloss_transformer.models.vocab import (
+    ID_BOS,
+    ID_EOS,
+    ID_MASK,
+    ID_PAD,
+    ID_UNK,
+    ID_UNPARSED,
+    SPECIAL_TOKS,
+)
 from pangloss_transformer.schema.pangloss_u_v2 import (
+    SCHEMA_DIGEST,
+    SCHEMA_VERSION,
     UFEAT_V2_DIM,
     UORD_VOCAB_SIZE,
     UPOS_17_SET,
@@ -70,21 +81,14 @@ from pangloss_transformer.schema.pangloss_u_v2 import (
     ud_feats_to_ufeat_ids,
 )
 
-# 6 reserved root vocabulary special tokens matching PanGloss-U v2 pretraining.
-ROOT_SPECIAL_TOKENS: tuple[str, ...] = (
-    "<PAD>",
-    "<UNK>",
-    "<BOS>",
-    "<EOS>",
-    "<MASK>",
-    "<ROOT>",
-)
-ROOT_PAD_ID = 0
-ROOT_UNK_ID = 1
-ROOT_BOS_ID = 2
-ROOT_EOS_ID = 3
-ROOT_MASK_ID = 4
-ROOT_TOKEN_ID = 5
+# 6 reserved root vocabulary special tokens unified with pangloss_transformer.models.vocab.
+ROOT_SPECIAL_TOKENS: tuple[str, ...] = SPECIAL_TOKS
+ROOT_PAD_ID = ID_PAD
+ROOT_UNK_ID = ID_UNK
+ROOT_MASK_ID = ID_MASK
+ROOT_UNPARSED_ID = ID_UNPARSED
+ROOT_BOS_ID = ID_BOS
+ROOT_EOS_ID = ID_EOS
 _ROOT_SPECIAL_SET: frozenset[str] = frozenset(ROOT_SPECIAL_TOKENS)
 
 DEFAULT_SPACY_MODELS: dict[str, str] = {
@@ -220,6 +224,13 @@ class UV2MorphLookupTable:
     ufeat_lists: tuple[tuple[int, ...], ...]
     max_feats: int
     skipped_guids: int = 0
+    aff_counts: np.ndarray | None = None
+    aff_slot_padded: np.ndarray | None = None
+    aff_ord_padded: np.ndarray | None = None
+    aff_feat_counts: np.ndarray | None = None
+    aff_feat_padded: np.ndarray | None = None
+    max_aff: int = 0
+    max_aff_feats: int = 0
 
     def map_classes_padded(self, morph_cls_ids: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Map ``int32`` class IDs to ``(upos_ids [N], ufeat_padded [N, max_feats])``."""
@@ -281,6 +292,111 @@ class UV2MorphLookupTable:
 
         return upos_out, flat_out, offsets
 
+    def map_classes_v2(
+        self,
+        morph_cls_ids: np.ndarray,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        """Vectorized map of class IDs to ``pg-uv2-shard-v2`` slot-grouped CSR arrays.
+
+        Returns ``(upos_ids, ufeat_ids, ufeat_offsets, aff_offsets, aff_slot_ids,
+        aff_ord_ids, aff_feat_offsets)`` where ``ufeat_ids`` is stored in exact
+        ``(token, affix, feat)`` order so ``aff_feat_offsets`` slices directly into
+        ``ufeat_ids`` and ``ufeat_offsets[t] == aff_feat_offsets[aff_offsets[t]]``.
+        """
+        cls = np.asarray(morph_cls_ids, dtype=np.int64)
+        n_tok = int(cls.shape[0])
+        if n_tok == 0:
+            return (
+                np.empty(0, dtype=np.int32),
+                np.empty(0, dtype=np.uint8),
+                np.zeros(1, dtype=np.int64),
+                np.zeros(1, dtype=np.int64),
+                np.empty(0, dtype=np.uint8),
+                np.empty(0, dtype=np.uint8),
+                np.zeros(1, dtype=np.int64),
+            )
+        if int(cls.min()) < 0 or int(cls.max()) >= self.upos_ids.shape[0]:
+            raise IndexError(
+                f"morph_cls_ids out of bounds [0, {self.upos_ids.shape[0]}): "
+                f"min={int(cls.min())}, max={int(cls.max())}"
+            )
+        if (
+            self.aff_counts is None
+            or self.aff_slot_padded is None
+            or self.aff_ord_padded is None
+            or self.aff_feat_counts is None
+            or self.aff_feat_padded is None
+        ):
+            raise ValueError("UV2MorphLookupTable was constructed without v2 affix slot tables")
+
+        upos_out = self.upos_ids[cls]
+        aff_counts_tok = self.aff_counts[cls]
+        aff_offsets = np.empty(n_tok + 1, dtype=np.int64)
+        aff_offsets[0] = 0
+        np.cumsum(aff_counts_tok, out=aff_offsets[1:])
+        total_aff = int(aff_offsets[-1])
+
+        ufeat_counts_tok = self.ufeat_counts[cls]
+        ufeat_offsets = np.empty(n_tok + 1, dtype=np.int64)
+        ufeat_offsets[0] = 0
+        np.cumsum(ufeat_counts_tok, out=ufeat_offsets[1:])
+        total_feats = int(ufeat_offsets[-1])
+
+        if total_aff == 0 or self.max_aff == 0:
+            return (
+                upos_out,
+                np.empty(0, dtype=np.uint8),
+                ufeat_offsets,
+                aff_offsets,
+                np.empty(0, dtype=np.uint8),
+                np.empty(0, dtype=np.uint8),
+                np.zeros(1, dtype=np.int64),
+            )
+
+        aff_slot_out = np.empty(total_aff, dtype=np.uint8)
+        aff_ord_out = np.empty(total_aff, dtype=np.uint8)
+        aff_f_counts = np.empty(total_aff, dtype=np.int32)
+        flat_f_out = np.empty(total_feats, dtype=np.uint8)
+
+        for start in range(0, n_tok, _MAP_CHUNK_TOKENS):
+            end = min(start + _MAP_CHUNK_TOKENS, n_tok)
+            chunk_cls = cls[start:end]
+            slot_pad = self.aff_slot_padded[chunk_cls]
+            valid = slot_pad > 0
+            a0 = int(aff_offsets[start])
+            a1 = int(aff_offsets[end])
+            aff_slot_out[a0:a1] = slot_pad[valid].astype(np.uint8, copy=False)
+            aff_ord_out[a0:a1] = self.aff_ord_padded[chunk_cls][valid].astype(
+                np.uint8, copy=False
+            )
+            aff_f_counts[a0:a1] = self.aff_feat_counts[chunk_cls][valid]
+            if total_feats > 0 and self.max_aff_feats > 0:
+                f_pad = self.aff_feat_padded[chunk_cls]
+                f0 = int(ufeat_offsets[start])
+                f1 = int(ufeat_offsets[end])
+                flat_f_out[f0:f1] = f_pad[f_pad >= 0].astype(np.uint8, copy=False)
+
+        aff_feat_offsets = np.empty(total_aff + 1, dtype=np.int64)
+        aff_feat_offsets[0] = 0
+        np.cumsum(aff_f_counts, out=aff_feat_offsets[1:])
+        return (
+            upos_out,
+            flat_f_out,
+            ufeat_offsets,
+            aff_offsets,
+            aff_slot_out,
+            aff_ord_out,
+            aff_feat_offsets,
+        )
+
 
 def build_morph_lookup(
     morph_pos: Sequence[str],
@@ -298,7 +414,11 @@ def build_morph_lookup(
     upos_ids = build_upos_lookup(morph_pos)
     ufeat_lists: list[tuple[int, ...]] = []
     counts = np.empty(n_cls, dtype=np.int32)
+    aff_counts = np.empty(n_cls, dtype=np.int32)
+    morphs_by_cls: list[tuple[tuple[int, int, tuple[int, ...]], ...]] = []
     max_feats = 0
+    max_aff = 0
+    max_aff_feats = 0
     skipped = 0
 
     for i, (upos_s, feats_s) in enumerate(zip(morph_pos, morph_feats, strict=True)):
@@ -311,10 +431,36 @@ def build_morph_lookup(
         if c > max_feats:
             max_feats = c
 
+        elems: list[tuple[int, int, tuple[int, ...]]] = []
+        for elem in tok.morphs:
+            fids = elem.feat_ids()
+            elems.append((elem.slot_id(), elem.ord_bucket, fids))
+            if len(fids) > max_aff_feats:
+                max_aff_feats = len(fids)
+        morphs_by_cls.append(tuple(elems))
+        ac = len(elems)
+        aff_counts[i] = ac
+        if ac > max_aff:
+            max_aff = ac
+
     ufeat_padded = np.full((n_cls, max_feats), _UFEAT_PAD_SENTINEL, dtype=np.int8)
     for i, ids in enumerate(ufeat_lists):
         if ids:
             ufeat_padded[i, : len(ids)] = np.asarray(ids, dtype=np.int8)
+
+    aff_slot_padded = np.zeros((n_cls, max_aff), dtype=np.int8)
+    aff_ord_padded = np.zeros((n_cls, max_aff), dtype=np.int8)
+    aff_feat_counts = np.zeros((n_cls, max_aff), dtype=np.int32)
+    aff_feat_padded = np.full(
+        (n_cls, max_aff, max_aff_feats), _UFEAT_PAD_SENTINEL, dtype=np.int8
+    )
+    for i, elems in enumerate(morphs_by_cls):
+        for j, (sid, oid, fids) in enumerate(elems):
+            aff_slot_padded[i, j] = sid
+            aff_ord_padded[i, j] = oid
+            aff_feat_counts[i, j] = len(fids)
+            if fids:
+                aff_feat_padded[i, j, : len(fids)] = np.asarray(fids, dtype=np.int8)
 
     return UV2MorphLookupTable(
         upos_ids=upos_ids,
@@ -323,6 +469,13 @@ def build_morph_lookup(
         ufeat_lists=tuple(ufeat_lists),
         max_feats=max_feats,
         skipped_guids=skipped,
+        aff_counts=aff_counts,
+        aff_slot_padded=aff_slot_padded,
+        aff_ord_padded=aff_ord_padded,
+        aff_feat_counts=aff_feat_counts,
+        aff_feat_padded=aff_feat_padded,
+        max_aff=max_aff,
+        max_aff_feats=max_aff_feats,
     )
 
 
@@ -462,6 +615,11 @@ class AnnotatedLangData:
     ufeat_offsets: np.ndarray
     sent_offsets: np.ndarray
     skipped_guids: int = 0
+    root_upos_ids: np.ndarray | None = None
+    aff_offsets: np.ndarray | None = None
+    aff_slot_ids: np.ndarray | None = None
+    aff_ord_ids: np.ndarray | None = None
+    aff_feat_offsets: np.ndarray | None = None
 
     @property
     def n_sents(self) -> int:
@@ -536,11 +694,19 @@ def _pack_sentence_dicts(
     annotations: Sequence[Mapping[str, Sequence[str]]],
 ) -> AnnotatedLangData:
     """Convert per-sentence ``{upos, morph, lemma}`` dicts to ``AnnotatedLangData``."""
-    cache: dict[tuple[str, str], tuple[int, tuple[int, ...], int]] = {}
+    cache: dict[
+        tuple[str, str, str],
+        tuple[int, int, tuple[tuple[int, int, tuple[int, ...]], ...], int],
+    ] = {}
     lemmas: list[str] = []
     upos_list: list[int] = []
+    root_upos_list: list[int] = []
     ufeat_vals: list[int] = []
     ufeat_offsets: list[int] = [0]
+    aff_slot_vals: list[int] = []
+    aff_ord_vals: list[int] = []
+    aff_feat_offsets: list[int] = [0]
+    aff_offsets: list[int] = [0]
     sent_offsets: list[int] = [0]
     skipped = 0
 
@@ -548,24 +714,37 @@ def _pack_sentence_dicts(
         upos_seq = sent["upos"]
         morph_seq = sent["morph"]
         lemma_seq = sent["lemma"]
+        root_upos_seq = sent.get("root_upos")
         n = len(upos_seq)
         if len(morph_seq) != n or len(lemma_seq) != n:
             raise ValueError(
                 f"annotation field lengths differ in {lang!r}: "
                 f"upos={n}, morph={len(morph_seq)}, lemma={len(lemma_seq)}"
             )
-        for u_s, m_s, l_s in zip(upos_seq, morph_seq, lemma_seq, strict=True):
-            key = (u_s, m_s)
+        if root_upos_seq is not None and len(root_upos_seq) != n:
+            raise ValueError(
+                f"annotation field lengths differ in {lang!r}: "
+                f"upos={n}, root_upos={len(root_upos_seq)}"
+            )
+        for idx, (u_s, m_s, l_s) in enumerate(zip(upos_seq, morph_seq, lemma_seq, strict=True)):
+            ru_s = "" if root_upos_seq is None else root_upos_seq[idx]
+            key = (u_s, m_s, ru_s)
             cached = cache.get(key)
             if cached is None:
-                tok = map_ud_to_uv2(u_s, m_s)
-                fids = ud_feats_to_ufeat_ids(m_s, upos=u_s)
-                cached = (tok.upos_id(), fids, tok.skipped_guids)
+                tok = map_ud_to_uv2(u_s, m_s, root_upos=(ru_s or None))
+                elems = tuple((el.slot_id(), el.ord_bucket, el.feat_ids()) for el in tok.morphs)
+                cached = (tok.upos_id(), tok.root_upos_id(), elems, tok.skipped_guids)
                 cache[key] = cached
-            u_id, fids, skip_n = cached
+            u_id, ru_id, elems, skip_n = cached
             skipped += skip_n
             upos_list.append(u_id)
-            ufeat_vals.extend(fids)
+            root_upos_list.append(ru_id)
+            for sid, oid, fids in elems:
+                aff_slot_vals.append(sid)
+                aff_ord_vals.append(oid)
+                ufeat_vals.extend(fids)
+                aff_feat_offsets.append(len(ufeat_vals))
+            aff_offsets.append(len(aff_slot_vals))
             ufeat_offsets.append(len(ufeat_vals))
             if l_s and has_guid(l_s):
                 lemmas.append("")
@@ -583,6 +762,11 @@ def _pack_sentence_dicts(
         ufeat_offsets=np.asarray(ufeat_offsets, dtype=np.int64),
         sent_offsets=np.asarray(sent_offsets, dtype=np.int64),
         skipped_guids=skipped,
+        root_upos_ids=np.asarray(root_upos_list, dtype=np.int32),
+        aff_offsets=np.asarray(aff_offsets, dtype=np.int64),
+        aff_slot_ids=np.asarray(aff_slot_vals, dtype=np.uint8),
+        aff_ord_ids=np.asarray(aff_ord_vals, dtype=np.uint8),
+        aff_feat_offsets=np.asarray(aff_feat_offsets, dtype=np.int64),
     )
 
 
@@ -712,6 +896,11 @@ def _annotate_with_spacy_gpu(
             ufeat_offsets=np.zeros(1, dtype=np.int64),
             sent_offsets=sent_offsets,
             skipped_guids=0,
+            root_upos_ids=np.empty(0, dtype=np.int32),
+            aff_offsets=np.zeros(1, dtype=np.int64),
+            aff_slot_ids=np.empty(0, dtype=np.uint8),
+            aff_ord_ids=np.empty(0, dtype=np.uint8),
+            aff_feat_offsets=np.zeros(1, dtype=np.int64),
         )
 
     meta = model.weights_meta
@@ -838,12 +1027,24 @@ def _annotate_with_spacy_gpu(
         all_pos = [*base_pos, *extra_pos]
         all_feats = [*base_feats, *extra_feats]
         morph_table = build_morph_lookup(all_pos, all_feats)
-        upos_ids, ufeat_ids, ufeat_offsets = morph_table.map_classes(morph_cls_all)
+        (
+            upos_ids,
+            ufeat_ids,
+            ufeat_offsets,
+            aff_offsets,
+            aff_slot_ids,
+            aff_ord_ids,
+            aff_feat_offsets,
+        ) = morph_table.map_classes_v2(morph_cls_all)
         skipped_guids = morph_table.skipped_guids + lemma_skipped_guids
     else:
         upos_ids = np.full(total_tokens, UPOS_TO_ID["UNK"], dtype=np.int32)
         ufeat_ids = np.empty(0, dtype=np.uint8)
         ufeat_offsets = np.zeros(total_tokens + 1, dtype=np.int64)
+        aff_offsets = np.zeros(total_tokens + 1, dtype=np.int64)
+        aff_slot_ids = np.empty(0, dtype=np.uint8)
+        aff_ord_ids = np.empty(0, dtype=np.uint8)
+        aff_feat_offsets = np.zeros(1, dtype=np.int64)
         skipped_guids = lemma_skipped_guids
 
     return AnnotatedLangData(
@@ -855,6 +1056,11 @@ def _annotate_with_spacy_gpu(
         ufeat_offsets=ufeat_offsets,
         sent_offsets=sent_offsets,
         skipped_guids=skipped_guids,
+        root_upos_ids=upos_ids.copy(),
+        aff_offsets=aff_offsets,
+        aff_slot_ids=aff_slot_ids,
+        aff_ord_ids=aff_ord_ids,
+        aff_feat_offsets=aff_feat_offsets,
     )
 
 
@@ -898,8 +1104,13 @@ def _pack_shard_tensors(
         tensors = {
             "root_ids": np.empty(0, dtype=np.int32),
             "upos_ids": np.empty(0, dtype=np.int32),
+            "root_upos_ids": np.empty(0, dtype=np.int32),
             "ufeat_ids": np.empty(0, dtype=np.uint8),
             "ufeat_offsets": np.zeros(1, dtype=np.int64),
+            "aff_offsets": np.zeros(1, dtype=np.int64),
+            "aff_slot_ids": np.empty(0, dtype=np.uint8),
+            "aff_ord_ids": np.empty(0, dtype=np.uint8),
+            "aff_feat_offsets": np.zeros(1, dtype=np.int64),
             "sent_offsets": np.zeros(1, dtype=np.int64),
             "lang_ids": np.empty(0, dtype=np.int32),
         }
@@ -907,6 +1118,7 @@ def _pack_shard_tensors(
 
     total_toks = 0
     total_ufeat = 0
+    total_aff = 0
     lang_sent_counts: dict[str, int] = {}
     lang_tok_counts: dict[str, int] = {}
 
@@ -917,20 +1129,30 @@ def _pack_shard_tensors(
         nt = t1 - t0
         total_toks += nt
         total_ufeat += int(d.ufeat_offsets[t1]) - int(d.ufeat_offsets[t0])
+        if d.aff_offsets is not None:
+            total_aff += int(d.aff_offsets[t1]) - int(d.aff_offsets[t0])
         lang_sent_counts[lang] = lang_sent_counts.get(lang, 0) + 1
         lang_tok_counts[lang] = lang_tok_counts.get(lang, 0) + nt
 
     root_ids = np.empty(total_toks, dtype=np.int32)
     upos_ids = np.empty(total_toks, dtype=np.int32)
+    root_upos_ids = np.empty(total_toks, dtype=np.int32)
     ufeat_ids = np.empty(total_ufeat, dtype=np.uint8)
     ufeat_offsets = np.empty(total_toks + 1, dtype=np.int64)
+    aff_offsets = np.empty(total_toks + 1, dtype=np.int64)
+    aff_slot_ids = np.empty(total_aff, dtype=np.uint8)
+    aff_ord_ids = np.empty(total_aff, dtype=np.uint8)
+    aff_feat_offsets = np.empty(total_aff + 1, dtype=np.int64)
     sent_offsets = np.empty(n_sents + 1, dtype=np.int64)
     lang_ids = np.empty(n_sents, dtype=np.int32)
 
     ufeat_offsets[0] = 0
+    aff_offsets[0] = 0
+    aff_feat_offsets[0] = 0
     sent_offsets[0] = 0
     tok_cursor = 0
     feat_cursor = 0
+    aff_cursor = 0
 
     for s_out, (lang, sidx) in enumerate(assignments):
         d = data_by_lang[lang]
@@ -941,6 +1163,10 @@ def _pack_shard_tensors(
         if nt > 0:
             next_tok = tok_cursor + nt
             upos_ids[tok_cursor:next_tok] = d.upos_ids[t0:t1]
+            if d.root_upos_ids is not None:
+                root_upos_ids[tok_cursor:next_tok] = d.root_upos_ids[t0:t1]
+            else:
+                root_upos_ids[tok_cursor:next_tok] = d.upos_ids[t0:t1]
             for i in range(nt):
                 lemma = d.lemmas[t0 + i]
                 if not lemma or lemma in _ROOT_SPECIAL_SET:
@@ -952,8 +1178,34 @@ def _pack_shard_tensors(
             nf = f1 - f0
             if nf > 0:
                 ufeat_ids[feat_cursor : feat_cursor + nf] = d.ufeat_ids[f0:f1]
-            delta = feat_cursor - f0
-            ufeat_offsets[tok_cursor + 1 : next_tok + 1] = d.ufeat_offsets[t0 + 1 : t1 + 1] + delta
+            delta_f = feat_cursor - f0
+            ufeat_offsets[tok_cursor + 1 : next_tok + 1] = (
+                d.ufeat_offsets[t0 + 1 : t1 + 1] + delta_f
+            )
+
+            if (
+                d.aff_offsets is not None
+                and d.aff_slot_ids is not None
+                and d.aff_ord_ids is not None
+                and d.aff_feat_offsets is not None
+            ):
+                a0 = int(d.aff_offsets[t0])
+                a1 = int(d.aff_offsets[t1])
+                na = a1 - a0
+                if na > 0:
+                    aff_slot_ids[aff_cursor : aff_cursor + na] = d.aff_slot_ids[a0:a1]
+                    aff_ord_ids[aff_cursor : aff_cursor + na] = d.aff_ord_ids[a0:a1]
+                    aff_feat_offsets[aff_cursor + 1 : aff_cursor + na + 1] = (
+                        d.aff_feat_offsets[a0 + 1 : a1 + 1] + delta_f
+                    )
+                delta_a = aff_cursor - a0
+                aff_offsets[tok_cursor + 1 : next_tok + 1] = (
+                    d.aff_offsets[t0 + 1 : t1 + 1] + delta_a
+                )
+                aff_cursor += na
+            else:
+                aff_offsets[tok_cursor + 1 : next_tok + 1] = aff_cursor
+
             tok_cursor = next_tok
             feat_cursor += nf
         sent_offsets[s_out + 1] = tok_cursor
@@ -961,8 +1213,13 @@ def _pack_shard_tensors(
     tensors = {
         "root_ids": root_ids,
         "upos_ids": upos_ids,
+        "root_upos_ids": root_upos_ids,
         "ufeat_ids": ufeat_ids,
         "ufeat_offsets": ufeat_offsets,
+        "aff_offsets": aff_offsets,
+        "aff_slot_ids": aff_slot_ids,
+        "aff_ord_ids": aff_ord_ids,
+        "aff_feat_offsets": aff_feat_offsets,
         "sent_offsets": sent_offsets,
         "lang_ids": lang_ids,
     }
@@ -1083,9 +1340,14 @@ def build_uv2_shards(
             plan_inputs[lang] = entry
         manifest: dict[str, Any] = {
             "format": "pg-uv2-shard-manifest-v1",
+            "shard_format": "pg-uv2-shard-v2",
+            "schema_version": SCHEMA_VERSION,
+            "schema_digest": SCHEMA_DIGEST,
             "dry_run": True,
             "created_utc": utc_now_iso(),
             "schema": {
+                "version": SCHEMA_VERSION,
+                "digest": SCHEMA_DIGEST,
                 "upos_vocab_size": UPOS_VOCAB_SIZE,
                 "ufeat_dim": UFEAT_V2_DIM,
                 "uslot_vocab_size": USLOT_VOCAB_SIZE,
@@ -1216,6 +1478,8 @@ def build_uv2_shards(
     )
     vocab_payload = {
         "format": "pg-uv2-root-vocab-v1",
+        "schema_version": SCHEMA_VERSION,
+        "schema_digest": SCHEMA_DIGEST,
         "special_tokens": list(ROOT_SPECIAL_TOKENS),
         "min_root_freq": min_root_freq,
         "vocab_size": len(root_vocab),
@@ -1250,6 +1514,7 @@ def build_uv2_shards(
     total_emitted_sents = 0
     total_emitted_toks = 0
     total_emitted_ufeat = 0
+    total_emitted_aff = 0
     total_oov_tokens = 0
 
     try:
@@ -1269,9 +1534,11 @@ def build_uv2_shards(
             n_sents = int(tensors["lang_ids"].shape[0])
             n_toks = int(tensors["root_ids"].shape[0])
             n_ufeat = int(tensors["ufeat_ids"].shape[0])
+            n_aff = int(tensors["aff_slot_ids"].shape[0])
             total_emitted_sents += n_sents
             total_emitted_toks += n_toks
             total_emitted_ufeat += n_ufeat
+            total_emitted_aff += n_aff
             total_oov_tokens += int(np.sum(tensors["root_ids"] == ROOT_UNK_ID))
             for lang, cnt in lang_sent_counts.items():
                 emitted_sents_by_lang[lang] = emitted_sents_by_lang.get(lang, 0) + cnt
@@ -1284,12 +1551,15 @@ def build_uv2_shards(
                 stage_shard_path,
                 tensors,
                 metadata={
-                    "format": "pg-uv2-shard-v1",
+                    "format": "pg-uv2-shard-v2",
+                    "schema_version": SCHEMA_VERSION,
+                    "schema_digest": SCHEMA_DIGEST,
                     "shard_index": str(s_idx),
                     "n_shards": str(n_shards),
                     "n_sents": str(n_sents),
                     "n_tokens": str(n_toks),
                     "n_ufeat": str(n_ufeat),
+                    "n_aff": str(n_aff),
                     "alpha": f"{alpha:.6f}",
                     "seed": str(seed),
                 },
@@ -1303,6 +1573,7 @@ def build_uv2_shards(
                     "n_sents": n_sents,
                     "n_tokens": n_toks,
                     "n_ufeat": n_ufeat,
+                    "n_aff": n_aff,
                     "lang_sent_counts": lang_sent_counts,
                     "lang_token_counts": lang_tok_counts,
                 }
@@ -1324,9 +1595,14 @@ def build_uv2_shards(
 
         manifest = {
             "format": "pg-uv2-shard-manifest-v1",
+            "shard_format": "pg-uv2-shard-v2",
+            "schema_version": SCHEMA_VERSION,
+            "schema_digest": SCHEMA_DIGEST,
             "dry_run": False,
             "created_utc": utc_now_iso(),
             "schema": {
+                "version": SCHEMA_VERSION,
+                "digest": SCHEMA_DIGEST,
                 "upos_vocab_size": UPOS_VOCAB_SIZE,
                 "ufeat_dim": UFEAT_V2_DIM,
                 "uslot_vocab_size": USLOT_VOCAB_SIZE,
@@ -1364,6 +1640,7 @@ def build_uv2_shards(
                 "n_sents": total_emitted_sents,
                 "n_tokens": total_emitted_toks,
                 "n_ufeat": total_emitted_ufeat,
+                "n_aff": total_emitted_aff,
                 "skipped_guids": total_skipped_guids,
             },
         }

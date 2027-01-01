@@ -30,7 +30,15 @@ from ..models.universal_enhancer import (
     UniversalEnhancerConfig,
     UniversalMorphEnhancer,
 )
-from ..schema.pangloss_u_v2 import UFEAT_V2_DIM
+from ..models.vocab import SPECIAL_TOKS
+from ..schema.pangloss_u_v2 import (
+    SCHEMA_DIGEST,
+    SCHEMA_VERSION,
+    UFEAT_V2_DIM,
+    UORD_VOCAB_SIZE,
+    USLOT_VOCAB_SIZE,
+    validate_schema_identity,
+)
 from .finetune import (
     SampledRootSoftmax,
     WSDScheduler,
@@ -41,7 +49,6 @@ from .finetune import (
 )
 
 CKPT_FORMAT = "universal_enhancer_ckpt_v1"
-DEFAULT_SPECIAL_TOKS: tuple[str, ...] = ("<PAD>", "<UNK>", "<MASK>", "<UNPARSED>", "<BOS>", "<EOS>")
 logger = logging.getLogger(__name__)
 
 
@@ -76,6 +83,12 @@ def _list_shard_paths(data_dir: str | Path) -> list[Path]:
     manifest_path = d / "manifest.json"
     if manifest_path.is_file():
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        schema_obj = manifest.get("schema") if isinstance(manifest.get("schema"), Mapping) else {}
+        validate_schema_identity(
+            manifest.get("schema_version") or schema_obj.get("version"),
+            manifest.get("schema_digest") or schema_obj.get("digest"),
+            context=str(manifest_path),
+        )
         entries = manifest.get("shards") or []
         paths: list[Path] = []
         for e in entries:
@@ -133,8 +146,23 @@ def _mock_labse_table(vocab_size: int, sem_dim: int, *, seed: int = 0) -> torch.
 
 def _select_special_exclude_ids(root_vocab: Mapping[str, Any]) -> list[int]:
     specials = root_vocab.get("special_toks") or root_vocab.get("special_tokens")
-    n_special = len(specials) if specials is not None else len(DEFAULT_SPECIAL_TOKS)
+    n_special = len(specials) if specials is not None else len(SPECIAL_TOKS)
     return list(range(n_special))
+
+
+def _normalize_counts(
+    counts: Sequence[int] | np.ndarray | torch.Tensor,
+    *,
+    n_items: int,
+    name: str,
+) -> torch.Tensor:
+    if isinstance(counts, torch.Tensor):
+        counts_t = counts.detach().cpu().to(dtype=torch.int64).reshape(-1).clone()
+    else:
+        counts_t = torch.as_tensor(np.asarray(counts, dtype=np.int64).reshape(-1))
+    if counts_t.numel() != n_items:
+        raise ValueError(f"{name} length {counts_t.numel()} != {n_items}")
+    return counts_t
 
 
 def _normalize_ufeat_counts(
@@ -142,13 +170,62 @@ def _normalize_ufeat_counts(
     *,
     n_ufeat: int,
 ) -> torch.Tensor:
-    if isinstance(ufeat_counts, torch.Tensor):
-        counts_t = ufeat_counts.detach().cpu().to(dtype=torch.int64).reshape(-1).clone()
-    else:
-        counts_t = torch.as_tensor(np.asarray(ufeat_counts, dtype=np.int64).reshape(-1))
-    if counts_t.numel() != n_ufeat:
-        raise ValueError(f"ufeat_counts length {counts_t.numel()} != n_ufeat={n_ufeat}")
-    return counts_t
+    return _normalize_counts(ufeat_counts, n_items=n_ufeat, name="ufeat_counts")
+
+
+def compute_shard_counts(
+    data_dir: str | Path,
+    *,
+    n_ufeat: int = UFEAT_V2_DIM,
+    n_uslot: int = USLOT_VOCAB_SIZE,
+    n_uord: int = UORD_VOCAB_SIZE,
+) -> dict[str, np.ndarray]:
+    """Count occurrences of ``UFEAT_V2``, ``USLOT_12``, and ``UORD_11`` across shards."""
+    shard_paths = _list_shard_paths(data_dir)
+    ufeat_counts = np.zeros((n_ufeat,), dtype=np.int64)
+    uslot_counts = np.zeros((n_uslot,), dtype=np.int64)
+    uord_counts = np.zeros((n_uord,), dtype=np.int64)
+    for sp in shard_paths:
+        if sp.suffix == ".safetensors":
+            tensors, meta = read_safetensors(sp, return_metadata=True)
+            validate_schema_identity(
+                meta.get("schema_version"),
+                meta.get("schema_digest"),
+                context=str(sp),
+            )
+            f = np.asarray(tensors["ufeat_ids"], dtype=np.int64).ravel()
+            if "aff_slot_ids" in tensors:
+                s = np.asarray(tensors["aff_slot_ids"], dtype=np.int64).ravel()
+                s = s[(s >= 0) & (s < n_uslot)]
+                if s.size > 0:
+                    uslot_counts += np.bincount(s, minlength=n_uslot)
+            if "aff_ord_ids" in tensors:
+                o = np.asarray(tensors["aff_ord_ids"], dtype=np.int64).ravel()
+                o = o[(o >= 0) & (o < n_uord)]
+                if o.size > 0:
+                    uord_counts += np.bincount(o, minlength=n_uord)
+        else:
+            data = torch.load(str(sp), map_location="cpu", weights_only=True)
+            f = data["rd_aff_feat_ids"].numpy().ravel()
+            mask = data["rd_aff_mask"].numpy().astype(bool)
+            if "rd_aff_slot" in data:
+                s = data["rd_aff_slot"].numpy()[mask].astype(np.int64).ravel()
+                s = s[(s >= 0) & (s < n_uslot)]
+                if s.size > 0:
+                    uslot_counts += np.bincount(s, minlength=n_uslot)
+            if "rd_aff_ord" in data:
+                o = data["rd_aff_ord"].numpy()[mask].astype(np.int64).ravel()
+                o = o[(o >= 0) & (o < n_uord)]
+                if o.size > 0:
+                    uord_counts += np.bincount(o, minlength=n_uord)
+        f = f[(f >= 0) & (f < n_ufeat)]
+        if f.size > 0:
+            ufeat_counts += np.bincount(f, minlength=n_ufeat)
+    return {
+        "ufeat_counts": ufeat_counts,
+        "uslot_counts": uslot_counts,
+        "uord_counts": uord_counts,
+    }
 
 
 def compute_shard_ufeat_counts(
@@ -157,19 +234,7 @@ def compute_shard_ufeat_counts(
     n_ufeat: int = UFEAT_V2_DIM,
 ) -> np.ndarray:
     """Count occurrences of each ``UFEAT_V2`` atom across shards in ``data_dir``."""
-    shard_paths = _list_shard_paths(data_dir)
-    counts = np.zeros((n_ufeat,), dtype=np.int64)
-    for sp in shard_paths:
-        if sp.suffix == ".safetensors":
-            tensors = read_safetensors(sp)
-            f = np.asarray(tensors["ufeat_ids"], dtype=np.int64).ravel()
-        else:
-            data = torch.load(str(sp), map_location="cpu", weights_only=True)
-            f = data["rd_aff_feat_ids"].numpy().ravel()
-        f = f[(f >= 0) & (f < n_ufeat)]
-        if f.size > 0:
-            counts += np.bincount(f, minlength=n_ufeat)
-    return counts
+    return compute_shard_counts(data_dir, n_ufeat=n_ufeat)["ufeat_counts"]
 
 
 def _make_adamw(
@@ -199,14 +264,18 @@ def _save_pretrain_checkpoint(
     py_rng: random.Random,
     data_dir: str,
     ufeat_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
+    uslot_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
+    uord_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
     metrics: Mapping[str, Any] | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> Path:
-    """Save a resumable universal pretraining checkpoint with native ``ufeat_counts``."""
+    """Save a resumable universal pretraining checkpoint with native schema counts."""
     path.parent.mkdir(parents=True, exist_ok=True)
     raw_model = getattr(model, "_orig_mod", model)
     payload: dict[str, Any] = {
         "format": CKPT_FORMAT,
+        "schema_version": SCHEMA_VERSION,
+        "schema_digest": SCHEMA_DIGEST,
         "phase": phase,
         "cfg": asdict(raw_model.cfg),
         "model_state": {k: v.detach().cpu() for k, v in raw_model.state_dict().items()},
@@ -226,8 +295,16 @@ def _save_pretrain_checkpoint(
         "saved_utc": datetime.now(UTC).isoformat(),
     }
     if ufeat_counts is not None:
-        payload["ufeat_counts"] = _normalize_ufeat_counts(
-            ufeat_counts, n_ufeat=raw_model.cfg.n_ufeat
+        payload["ufeat_counts"] = _normalize_counts(
+            ufeat_counts, n_items=raw_model.cfg.n_ufeat, name="ufeat_counts"
+        )
+    if uslot_counts is not None:
+        payload["uslot_counts"] = _normalize_counts(
+            uslot_counts, n_items=raw_model.cfg.n_uslot, name="uslot_counts"
+        )
+    if uord_counts is not None:
+        payload["uord_counts"] = _normalize_counts(
+            uord_counts, n_items=raw_model.cfg.n_uord, name="uord_counts"
         )
     if torch.cuda.is_available():
         payload["rng_state_cuda"] = torch.cuda.get_rng_state().cpu()
@@ -246,6 +323,11 @@ def load_universal_checkpoint(
     ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
     if "cfg" not in ckpt or "model_state" not in ckpt:
         raise ValueError(f"invalid universal checkpoint {ckpt_path}: missing cfg/model_state")
+    validate_schema_identity(
+        ckpt.get("schema_version"),
+        ckpt.get("schema_digest"),
+        context=str(ckpt_path),
+    )
     cfg = UniversalEnhancerConfig(**ckpt["cfg"])
     model = UniversalMorphEnhancer(cfg).to(device)
     model.load_state_dict(ckpt["model_state"], strict=True)
@@ -269,7 +351,15 @@ class ShardBatchDataset:
         ).tolist()
 
     def _init_from_safetensors(self, path: Path) -> None:
-        tensors = read_safetensors(path)
+        tensors, meta = read_safetensors(path, return_metadata=True)
+        validate_schema_identity(
+            meta.get("schema_version"),
+            meta.get("schema_digest"),
+            context=str(path),
+        )
+        fmt = meta.get("format", "pg-uv2-shard-v1")
+        self.shard_format = fmt
+
         sent_offs = np.asarray(tensors["sent_offsets"], dtype=np.int64)
         root_ids = np.asarray(tensors["root_ids"], dtype=np.int64)
         upos_ids = np.asarray(tensors["upos_ids"], dtype=np.int64)
@@ -280,8 +370,77 @@ class ShardBatchDataset:
         self.n_sents = int(sent_offs.shape[0]) - 1
         self.n_tokens = n_toks
         self.n_readings = n_toks
-        self.max_aff = 1
 
+        v2_keys = ("aff_offsets", "aff_slot_ids", "aff_ord_ids", "aff_feat_offsets")
+        has_v2 = all(k in tensors for k in v2_keys)
+        if fmt == "pg-uv2-shard-v2" and not has_v2:
+            missing = [k for k in v2_keys if k not in tensors]
+            raise ValueError(f"{path}: pg-uv2-shard-v2 missing required tensors {missing}")
+
+        if has_v2:
+            root_upos_ids = (
+                np.asarray(tensors["root_upos_ids"], dtype=np.int64)
+                if "root_upos_ids" in tensors
+                else upos_ids
+            )
+            aff_offs = np.asarray(tensors["aff_offsets"], dtype=np.int64)
+            aff_slot_ids = np.asarray(tensors["aff_slot_ids"], dtype=np.int64)
+            aff_ord_ids = np.asarray(tensors["aff_ord_ids"], dtype=np.int64)
+            aff_feat_offs = np.asarray(tensors["aff_feat_offsets"], dtype=np.int64)
+
+            if aff_offs.shape != (n_toks + 1,):
+                raise ValueError(
+                    f"{path}: aff_offsets shape {aff_offs.shape} != ({n_toks + 1},)"
+                )
+            n_aff = int(aff_slot_ids.shape[0])
+            if aff_ord_ids.shape != (n_aff,):
+                raise ValueError(
+                    f"{path}: aff_ord_ids shape {aff_ord_ids.shape} != ({n_aff},)"
+                )
+            if aff_feat_offs.shape != (n_aff + 1,):
+                raise ValueError(
+                    f"{path}: aff_feat_offsets shape {aff_feat_offs.shape} != ({n_aff + 1},)"
+                )
+            if root_upos_ids.shape != (n_toks,):
+                raise ValueError(
+                    f"{path}: root_upos_ids shape {root_upos_ids.shape} != ({n_toks},)"
+                )
+
+            max_aff_raw = int(np.max(aff_offs[1:] - aff_offs[:-1])) if n_toks > 0 else 0
+            max_f_raw = int(np.max(aff_feat_offs[1:] - aff_feat_offs[:-1])) if n_aff > 0 else 0
+            self.max_aff = max(1, max_aff_raw)
+            self.max_feats = max(1, max_f_raw)
+
+            rd_aff_feat = np.full((n_toks, self.max_aff, self.max_feats), -1, dtype=np.int64)
+            rd_aff_slot = np.zeros((n_toks, self.max_aff), dtype=np.int64)
+            rd_aff_ord = np.zeros((n_toks, self.max_aff), dtype=np.int64)
+            rd_aff_mask = np.zeros((n_toks, self.max_aff), dtype=bool)
+            for ti in range(n_toks):
+                a0 = int(aff_offs[ti])
+                a1 = int(aff_offs[ti + 1])
+                for ai, a in enumerate(range(a0, a1)):
+                    rd_aff_slot[ti, ai] = int(aff_slot_ids[a])
+                    rd_aff_ord[ti, ai] = int(aff_ord_ids[a])
+                    rd_aff_mask[ti, ai] = True
+                    f0 = int(aff_feat_offs[a])
+                    f1 = int(aff_feat_offs[a + 1])
+                    if f1 > f0:
+                        rd_aff_feat[ti, ai, : f1 - f0] = ufeat_ids[f0:f1]
+
+            self.sent_tok_offsets = sent_offs
+            self.tok_rd_offsets = np.arange(n_toks + 1, dtype=np.int64)
+            self.tok_tgt_rid = np.arange(n_toks, dtype=np.int64)
+            self.rd_root_id = root_ids
+            self.rd_upos_id = upos_ids
+            self.rd_root_upos_id = root_upos_ids
+            self.rd_aff_feat_ids = rd_aff_feat
+            self.rd_aff_slot = rd_aff_slot
+            self.rd_aff_ord = rd_aff_ord
+            self.rd_aff_mask = rd_aff_mask
+            return
+
+        # Backward-compatible reader for legacy pg-uv2-shard-v1 flat shards.
+        self.max_aff = 1
         max_f = int(np.max(ufeat_offs[1:] - ufeat_offs[:-1])) if n_toks > 0 else 0
         self.max_feats = max(1, max_f)
         rd_aff_feat = np.full((n_toks, 1, self.max_feats), -1, dtype=np.int64)
@@ -498,6 +657,8 @@ def _run_wsd_training_loop(
     device: torch.device,
     data_dir: str,
     ufeat_counts: Sequence[int] | np.ndarray | torch.Tensor | None,
+    uslot_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
+    uord_counts: Sequence[int] | np.ndarray | torch.Tensor | None = None,
     batch_size: int,
     mask_prob: float,
     k_neg: int,
@@ -505,6 +666,8 @@ def _run_wsd_training_loop(
     w_root: float,
     w_upos: float,
     w_ufeat: float,
+    mask_inactive_ufeat: bool = False,
+    ufeat_norm: str = "mean",
     seed: int,
     py_rng: random.Random,
     start_step: int,
@@ -522,6 +685,17 @@ def _run_wsd_training_loop(
     compile_model: bool,
     extra_meta: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    if not (0.0 <= mask_prob <= 1.0):
+        raise ValueError(f"mask_prob={mask_prob} must be in [0, 1]")
+    if ufeat_norm not in ("mean", "sum"):
+        raise ValueError(f"invalid ufeat_norm {ufeat_norm!r}; expected 'mean' or 'sum'")
+    active_ufeat_mask: torch.Tensor | None = None
+    if mask_inactive_ufeat and ufeat_counts is not None:
+        counts_t = _normalize_counts(
+            ufeat_counts, n_items=model.cfg.n_ufeat, name="ufeat_counts"
+        )
+        active_ufeat_mask = (counts_t > 0).to(device=device)
+
     is_cuda = device.type == "cuda"
     model.train()
 
@@ -625,6 +799,8 @@ def _run_wsd_training_loop(
                     w_root=w_root,
                     w_upos=w_upos,
                     w_ufeat=w_ufeat,
+                    active_ufeat_mask=active_ufeat_mask,
+                    ufeat_norm=ufeat_norm,
                 )
                 loss = losses["loss"]
 
@@ -690,6 +866,8 @@ def _run_wsd_training_loop(
                             py_rng=py_rng,
                             data_dir=data_dir,
                             ufeat_counts=ufeat_counts,
+                            uslot_counts=uslot_counts,
+                            uord_counts=uord_counts,
                             metrics={"lr_scale": last_lr_scale},
                             extra=extra_meta,
                         )
@@ -725,6 +903,12 @@ def _run_wsd_training_loop(
         "wall_s": wall_s,
         "milestones_saved": milestone_paths,
         "has_ufeat_counts": ufeat_counts is not None,
+        "has_uslot_counts": uslot_counts is not None,
+        "has_uord_counts": uord_counts is not None,
+        "mask_prob": float(mask_prob),
+        "mask_inactive_ufeat": bool(mask_inactive_ufeat),
+        "ufeat_norm": ufeat_norm,
+        "qk_norm": bool(model.cfg.qk_norm),
     }
 
     if out_ckpt is not None:
@@ -744,6 +928,8 @@ def _run_wsd_training_loop(
             py_rng=py_rng,
             data_dir=data_dir,
             ufeat_counts=ufeat_counts,
+            uslot_counts=uslot_counts,
+            uord_counts=uord_counts,
             metrics=metrics,
             extra=extra_meta,
         )
@@ -771,6 +957,7 @@ def run_pretrain(
     delta_dropout: float = 0.30,
     delta_wd: float = 1.0,
     bundle_flatten_p: float = 0.30,
+    qk_norm: bool = False,
     lr: float = 3e-4,
     weight_decay: float = 0.01,
     warmup_steps: int = 2000,
@@ -782,6 +969,8 @@ def run_pretrain(
     w_root: float = 1.0,
     w_upos: float = 1.0,
     w_ufeat: float = 1.0,
+    mask_inactive_ufeat: bool = False,
+    ufeat_norm: str = "mean",
     max_sents: int | None = None,
     max_steps: int | None = None,
     milestones: list[int] | None = None,
@@ -846,8 +1035,21 @@ def run_pretrain(
         if is_cuda and "rng_state_cuda" in ckpt:
             torch.cuda.set_rng_state(ckpt["rng_state_cuda"].cpu())
         ufeat_counts = ckpt.get("ufeat_counts")
-        if ufeat_counts is None:
-            ufeat_counts = compute_shard_ufeat_counts(data_dir, n_ufeat=model.cfg.n_ufeat)
+        uslot_counts = ckpt.get("uslot_counts")
+        uord_counts = ckpt.get("uord_counts")
+        if ufeat_counts is None or uslot_counts is None or uord_counts is None:
+            computed = compute_shard_counts(
+                data_dir,
+                n_ufeat=model.cfg.n_ufeat,
+                n_uslot=model.cfg.n_uslot,
+                n_uord=model.cfg.n_uord,
+            )
+            if ufeat_counts is None:
+                ufeat_counts = computed["ufeat_counts"]
+            if uslot_counts is None:
+                uslot_counts = computed["uslot_counts"]
+            if uord_counts is None:
+                uord_counts = computed["uord_counts"]
     else:
         torch.manual_seed(seed)
         py_rng = random.Random(seed)
@@ -863,6 +1065,7 @@ def run_pretrain(
             bundle_flatten_p=bundle_flatten_p,
             dropout=dropout,
             max_seq_len=max_seq_len,
+            qk_norm=qk_norm,
             n_roots=n_roots,
         )
         model = UniversalMorphEnhancer(cfg).to(device)
@@ -881,7 +1084,15 @@ def run_pretrain(
         start_shard_cursor = 0
         start_batch_cursor = 0
         saved_milestones = []
-        ufeat_counts = compute_shard_ufeat_counts(data_dir, n_ufeat=model.cfg.n_ufeat)
+        computed = compute_shard_counts(
+            data_dir,
+            n_ufeat=model.cfg.n_ufeat,
+            n_uslot=model.cfg.n_uslot,
+            n_uord=model.cfg.n_uord,
+        )
+        ufeat_counts = computed["ufeat_counts"]
+        uslot_counts = computed["uslot_counts"]
+        uord_counts = computed["uord_counts"]
 
     train_model = maybe_compile(model, enabled=compile_model, mode="default", dynamic=True)
     return _run_wsd_training_loop(
@@ -897,6 +1108,8 @@ def run_pretrain(
         device=device,
         data_dir=str(data_dir),
         ufeat_counts=ufeat_counts,
+        uslot_counts=uslot_counts,
+        uord_counts=uord_counts,
         batch_size=batch_size,
         mask_prob=mask_prob,
         k_neg=eff_k_neg,
@@ -904,6 +1117,8 @@ def run_pretrain(
         w_root=w_root,
         w_upos=w_upos,
         w_ufeat=w_ufeat,
+        mask_inactive_ufeat=mask_inactive_ufeat,
+        ufeat_norm=ufeat_norm,
         seed=seed,
         py_rng=py_rng,
         start_step=start_step,
@@ -940,6 +1155,8 @@ def run_cooldown(
     w_root: float = 1.0,
     w_upos: float = 1.0,
     w_ufeat: float = 1.0,
+    mask_inactive_ufeat: bool = False,
+    ufeat_norm: str = "mean",
     log_every: int = 50,
     compile_model: bool = False,
     inductor_cache_dir: str | None = None,
@@ -1013,8 +1230,21 @@ def run_cooldown(
         torch.cuda.set_rng_state(ckpt["rng_state_cuda"].cpu())
 
     ufeat_counts = ckpt.get("ufeat_counts")
-    if ufeat_counts is None:
-        ufeat_counts = compute_shard_ufeat_counts(eff_data_dir, n_ufeat=model.cfg.n_ufeat)
+    uslot_counts = ckpt.get("uslot_counts")
+    uord_counts = ckpt.get("uord_counts")
+    if ufeat_counts is None or uslot_counts is None or uord_counts is None:
+        computed = compute_shard_counts(
+            eff_data_dir,
+            n_ufeat=model.cfg.n_ufeat,
+            n_uslot=model.cfg.n_uslot,
+            n_uord=model.cfg.n_uord,
+        )
+        if ufeat_counts is None:
+            ufeat_counts = computed["ufeat_counts"]
+        if uslot_counts is None:
+            uslot_counts = computed["uslot_counts"]
+        if uord_counts is None:
+            uord_counts = computed["uord_counts"]
 
     parent_step = int(ckpt["step"])
     parent_sents_seen = int(ckpt["sents_seen"])
@@ -1041,6 +1271,8 @@ def run_cooldown(
         device=device,
         data_dir=eff_data_dir,
         ufeat_counts=ufeat_counts,
+        uslot_counts=uslot_counts,
+        uord_counts=uord_counts,
         batch_size=batch_size,
         mask_prob=mask_prob,
         k_neg=eff_k_neg,
@@ -1048,6 +1280,8 @@ def run_cooldown(
         w_root=w_root,
         w_upos=w_upos,
         w_ufeat=w_ufeat,
+        mask_inactive_ufeat=mask_inactive_ufeat,
+        ufeat_norm=ufeat_norm,
         seed=seed,
         py_rng=py_rng,
         start_step=parent_step,
@@ -1098,6 +1332,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--delta-dropout", type=float, default=0.30)
     p_pre.add_argument("--delta-wd", type=float, default=1.0)
     p_pre.add_argument("--bundle-flatten-p", type=float, default=0.30)
+    p_pre.add_argument("--qk-norm", action="store_true")
     p_pre.add_argument("--lr", type=float, default=3e-4)
     p_pre.add_argument("--weight-decay", type=float, default=0.01)
     p_pre.add_argument("--warmup-steps", type=int, default=2000)
@@ -1109,6 +1344,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--w-root", type=float, default=1.0)
     p_pre.add_argument("--w-upos", type=float, default=1.0)
     p_pre.add_argument("--w-ufeat", type=float, default=1.0)
+    p_pre.add_argument("--mask-inactive-ufeat", action="store_true")
+    p_pre.add_argument("--ufeat-norm", choices=["mean", "sum"], default="mean")
     p_pre.add_argument("--max-sents", type=int, default=None)
     p_pre.add_argument("--max-steps", type=int, default=None)
     p_pre.add_argument("--milestones", type=str, default="250000,1000000,5000000")
@@ -1135,6 +1372,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cool.add_argument("--w-root", type=float, default=1.0)
     p_cool.add_argument("--w-upos", type=float, default=1.0)
     p_cool.add_argument("--w-ufeat", type=float, default=1.0)
+    p_cool.add_argument("--mask-inactive-ufeat", action="store_true")
+    p_cool.add_argument("--ufeat-norm", choices=["mean", "sum"], default="mean")
     p_cool.add_argument("--log-every", type=int, default=50)
     p_cool.add_argument("--compile", action="store_true")
     p_cool.add_argument("--inductor-cache-dir", default=None)
@@ -1164,6 +1403,7 @@ def main(argv: list[str] | None = None) -> int:
             delta_dropout=args.delta_dropout,
             delta_wd=args.delta_wd,
             bundle_flatten_p=args.bundle_flatten_p,
+            qk_norm=args.qk_norm,
             lr=args.lr,
             weight_decay=args.weight_decay,
             warmup_steps=args.warmup_steps,
@@ -1175,6 +1415,8 @@ def main(argv: list[str] | None = None) -> int:
             w_root=args.w_root,
             w_upos=args.w_upos,
             w_ufeat=args.w_ufeat,
+            mask_inactive_ufeat=args.mask_inactive_ufeat,
+            ufeat_norm=args.ufeat_norm,
             max_sents=args.max_sents,
             max_steps=args.max_steps,
             milestones=_parse_int_list(args.milestones),
@@ -1202,6 +1444,8 @@ def main(argv: list[str] | None = None) -> int:
             w_root=args.w_root,
             w_upos=args.w_upos,
             w_ufeat=args.w_ufeat,
+            mask_inactive_ufeat=args.mask_inactive_ufeat,
+            ufeat_norm=args.ufeat_norm,
             log_every=args.log_every,
             compile_model=args.compile,
             inductor_cache_dir=args.inductor_cache_dir,

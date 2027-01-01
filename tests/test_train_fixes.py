@@ -27,7 +27,16 @@ from pangloss_transformer.models.vocab import (  # noqa: E402
     TOK_UNK,
     MorphVocab,
 )
-from pangloss_transformer.schema.pangloss_u_v2 import UFEAT_V2_DIM, UFEAT_V2_INDEX  # noqa: E402
+from pangloss_transformer.schema.pangloss_u_v2 import (  # noqa: E402
+    SCHEMA_DIGEST,
+    SCHEMA_VERSION,
+    UFEAT_V2_DIM,
+    UFEAT_V2_INDEX,
+    UORD_VOCAB_SIZE,
+    USLOT_TO_ID,
+    USLOT_VOCAB_SIZE,
+    validate_schema_identity,
+)
 from pangloss_transformer.train.finetune import (  # noqa: E402
     WSDScheduler,
     build_root_anchor_weights,
@@ -37,9 +46,11 @@ from pangloss_transformer.train.finetune import (  # noqa: E402
     run_finetune,
 )
 from pangloss_transformer.train.pretrain import (  # noqa: E402
+    ShardBatchDataset,
     _list_shard_paths,
     _load_root_vocab,
     _save_pretrain_checkpoint,
+    compute_shard_counts,
     compute_shard_ufeat_counts,
     load_universal_checkpoint,
     run_cooldown,
@@ -572,4 +583,336 @@ def test_run_finetune_validates_ufeat_counts_shape() -> None:
             batch_size=2,
             ufeat_counts=np.zeros((UFEAT_V2_DIM - 1,), dtype=np.int64),
             device_str="cpu",
+        )
+
+
+def test_shard_v2_produces_nonzero_e_uslot_gradients_and_persists_counts(
+    tmp_path: Path,
+) -> None:
+    en_txt = tmp_path / "de.txt"
+    en_txt.write_text("cat runs quickly .\ndog walked happily .\n", encoding="utf-8")
+
+    def _multi_slot_annotator(
+        _lang: str, sents: list[list[str]]
+    ) -> list[dict[str, list[str]]]:
+        return [
+            {
+                "upos": ["NOUN", "VERB", "ADV", "PUNCT"][: len(toks)],
+                "morph": [
+                    "Case=Nom|Number=Sing",
+                    "Mood=Ind|Tense=Pres|Person=3|Number=Sing|Voice=Act",
+                    "Degree=Cmp",
+                    "",
+                ][: len(toks)],
+                "lemma": list(toks),
+            }
+            for toks in sents
+        ]
+
+    shard_dir = tmp_path / "v2_shards"
+    build_uv2_shards(
+        inputs={"de": en_txt},
+        out_dir=shard_dir,
+        n_shards=1,
+        alpha=0.5,
+        seed=7,
+        min_root_freq=1,
+        use_rust=False,
+        annotator=_multi_slot_annotator,
+    )
+
+    shard = ShardBatchDataset(shard_dir / "shard_0000.safetensors")
+    assert shard.shard_format == "pg-uv2-shard-v2"
+    assert shard.max_aff >= 3
+    assert int((shard.rd_aff_slot > 0).sum()) > 0
+    assert np.any(shard.rd_aff_slot == USLOT_TO_ID["CASE"])
+    assert np.any(shard.rd_aff_slot == USLOT_TO_ID["TAM"])
+    assert np.any(shard.rd_aff_slot == USLOT_TO_ID["VALENCY"])
+
+    rv = _load_root_vocab(shard_dir)
+    n_roots = int(rv["vocab_size"])
+    cfg = UniversalEnhancerConfig(
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        n_roots=n_roots,
+        bundle_flatten_p=0.0,
+    )
+    model = UniversalMorphEnhancer(cfg)
+    model.train()
+    batch = shard.collate_batch(
+        [0, 1],
+        device=torch.device("cpu"),
+        mask_prob=0.25,
+        py_rng=random.Random(123),
+    )
+    gen = torch.Generator().manual_seed(0)
+    labse = torch.randn((n_roots, 16), generator=gen)
+    labse[0].zero_()
+    h = model.forward_readings(
+        batch["B"],
+        batch["T"],
+        batch["tok_pos"],
+        batch["tok_weights"],
+        batch["readings"],
+        labse,
+        valid_mask=batch["valid_mask"],
+        masked_pos=batch["masked_pos"],
+    )
+    assert isinstance(h, torch.Tensor)
+    h[batch["masked_pos"]].sum().backward()
+    grad = model.E_uslot.weight.grad
+    assert grad is not None
+    # PAD row stays zero; active functional slots receive non-zero gradients.
+    assert float(grad[0].abs().max().item()) == 0.0
+    assert float(grad[1:].abs().max().item()) > 0.0
+    nonzero_slots = (grad[1:].abs().sum(dim=-1) > 0).nonzero().view(-1) + 1
+    assert nonzero_slots.numel() >= 2
+
+    # Checkpoints persist ufeat_counts, uslot_counts, uord_counts, schema_version, schema_digest.
+    expected = compute_shard_counts(shard_dir)
+    assert expected["uslot_counts"].shape == (USLOT_VOCAB_SIZE,)
+    assert expected["uord_counts"].shape == (UORD_VOCAB_SIZE,)
+    assert int(expected["uslot_counts"][1:].sum()) > 0
+    assert int(expected["uord_counts"].sum()) > 0
+
+    pre_res = run_pretrain(
+        data_dir=shard_dir,
+        out_dir=tmp_path / "v2_ckpt",
+        mock_labse=True,
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        qk_norm=True,
+        mask_prob=0.25,
+        mask_inactive_ufeat=True,
+        ufeat_norm="sum",
+        w_ufeat=2.0,
+        batch_size=2,
+        k_neg=2,
+        warmup_steps=1,
+        max_steps=1,
+        milestones=[],
+        log_every=0,
+        seed=13,
+        device_str="cpu",
+    )
+    assert pre_res["has_uslot_counts"] is True
+    assert pre_res["has_uord_counts"] is True
+    assert pre_res["qk_norm"] is True
+    assert pre_res["mask_prob"] == pytest.approx(0.25)
+    assert pre_res["mask_inactive_ufeat"] is True
+    assert pre_res["ufeat_norm"] == "sum"
+
+    loaded_model, payload = load_universal_checkpoint(pre_res["out_ckpt"])
+    assert loaded_model.cfg.qk_norm is True
+    assert loaded_model.blocks[0].self_attn.q_norm is not None
+    assert loaded_model.blocks[0].self_attn.k_norm is not None
+    assert payload["schema_version"] == SCHEMA_VERSION
+    assert payload["schema_digest"] == SCHEMA_DIGEST
+    assert np.array_equal(payload["ufeat_counts"].numpy(), expected["ufeat_counts"])
+    assert np.array_equal(payload["uslot_counts"].numpy(), expected["uslot_counts"])
+    assert np.array_equal(payload["uord_counts"].numpy(), expected["uord_counts"])
+
+    # Cooldown propagates uslot_counts and uord_counts cleanly.
+    cool_ckpt = tmp_path / "v2_cool.pt"
+    cool_res = run_cooldown(
+        from_ckpt=pre_res["out_ckpt"],
+        out_ckpt=cool_ckpt,
+        mock_labse=True,
+        cooldown_steps=1,
+        batch_size=2,
+        k_neg=2,
+        mask_prob=0.25,
+        mask_inactive_ufeat=True,
+        ufeat_norm="sum",
+        log_every=0,
+        device_str="cpu",
+    )
+    assert cool_res["has_uslot_counts"] is True
+    assert cool_res["has_uord_counts"] is True
+    _, cool_payload = load_universal_checkpoint(cool_ckpt)
+    assert np.array_equal(cool_payload["uslot_counts"].numpy(), expected["uslot_counts"])
+    assert np.array_equal(cool_payload["uord_counts"].numpy(), expected["uord_counts"])
+
+
+def test_schema_identity_mismatch_fails_fast(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="schema_version mismatch"):
+        validate_schema_identity("pangloss-u-v9.9", SCHEMA_DIGEST, context="unit")
+    with pytest.raises(ValueError, match="schema_digest mismatch"):
+        validate_schema_identity(SCHEMA_VERSION, "sha256:deadbeef", context="unit")
+
+    # Bad schema metadata in a .safetensors shard fails fast on load.
+    bad_shard = tmp_path / "bad.safetensors"
+    write_safetensors_pure(
+        bad_shard,
+        {
+            "sent_offsets": np.array([0, 1], dtype=np.int64),
+            "root_ids": np.array([6], dtype=np.int32),
+            "upos_ids": np.array([10], dtype=np.int32),
+            "ufeat_ids": np.empty(0, dtype=np.uint8),
+            "ufeat_offsets": np.array([0, 0], dtype=np.int64),
+            "lang_ids": np.array([0], dtype=np.int32),
+        },
+        metadata={
+            "format": "pg-uv2-shard-v2",
+            "schema_version": SCHEMA_VERSION,
+            "schema_digest": "sha256:0000",
+        },
+    )
+    with pytest.raises(ValueError, match="schema_digest mismatch"):
+        ShardBatchDataset(bad_shard)
+
+    # Bad schema metadata in manifest.json fails fast.
+    bad_dir = tmp_path / "bad_manifest"
+    bad_dir.mkdir()
+    (bad_dir / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "pangloss-u-v0.1",
+                "schema_digest": SCHEMA_DIGEST,
+                "shards": [{"filename": "shard_0000.safetensors"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="schema_version mismatch"):
+        _list_shard_paths(bad_dir)
+
+    # Bad schema metadata in checkpoint fails fast.
+    cfg = UniversalEnhancerConfig(d_model=32, n_layers=1, n_heads=4, d_ff=64, sem_dim=8, n_roots=8)
+    m = UniversalMorphEnhancer(cfg)
+    bad_ckpt = tmp_path / "bad_ckpt.pt"
+    torch.save(
+        {
+            "cfg": {
+                "d_model": 32,
+                "n_layers": 1,
+                "n_heads": 4,
+                "d_ff": 64,
+                "sem_dim": 8,
+                "n_roots": 8,
+            },
+            "model_state": m.state_dict(),
+            "schema_version": SCHEMA_VERSION,
+            "schema_digest": "sha256:bad",
+        },
+        str(bad_ckpt),
+    )
+    with pytest.raises(ValueError, match="schema_digest mismatch"):
+        load_universal_checkpoint(bad_ckpt)
+
+
+def test_loss_ufeat_active_atom_masking_and_scaling() -> None:
+    from pangloss_transformer.train.finetune import SampledRootSoftmax
+
+    torch.manual_seed(5)
+    n_roots = 12
+    cfg = UniversalEnhancerConfig(
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=8,
+        sem_bottleneck=4,
+        n_roots=n_roots,
+        qk_norm=True,
+    )
+    model = UniversalMorphEnhancer(cfg)
+    assert cfg.to_enhancer_config().qk_norm is True
+    sampler = SampledRootSoftmax(
+        n_roots, root_freqs=torch.ones(n_roots, dtype=torch.float64), k_neg=4, exclude_ids=[0, 1]
+    )
+    labse = torch.randn((n_roots, 8))
+    labse[0].zero_()
+
+    h = torch.randn((2, 3, 32), requires_grad=True)
+    masked_pos = torch.tensor([[True, False, True], [False, True, False]])
+    tgt_root = torch.tensor([[6, 7, 8], [9, 10, 11]])
+    tgt_upos = torch.tensor([[10, 11, 10], [11, 10, 11]])
+    tgt_ufeat = torch.zeros((2, 3, UFEAT_V2_DIM))
+    active_ids = [0, 2, 5, 30]
+    for fid in active_ids:
+        tgt_ufeat[0, 0, fid] = 1.0
+    active_mask = torch.zeros(UFEAT_V2_DIM, dtype=torch.bool)
+    active_mask[active_ids] = True
+
+    model.zero_grad(set_to_none=True)
+    out_mean = model.compute_pretrain_loss(
+        h,
+        masked_pos,
+        tgt_root,
+        tgt_upos,
+        tgt_ufeat,
+        labse,
+        sampler,
+        exclude_ids=[0, 1],
+        k_neg=4,
+        w_root=0.0,
+        w_upos=0.0,
+        w_ufeat=1.0,
+        active_ufeat_mask=active_mask,
+        ufeat_norm="mean",
+        generator=torch.Generator().manual_seed(99),
+    )
+    out_mean["loss"].backward()
+    w_grad = model.ufeat_head.weight.grad
+    b_grad = model.ufeat_head.bias.grad
+    assert w_grad is not None and b_grad is not None
+    inactive_mask = ~active_mask
+    # Inactive atoms receive exact zero gradient on both weight rows and bias entries.
+    assert float(w_grad[inactive_mask].abs().max().item()) == 0.0
+    assert float(b_grad[inactive_mask].abs().max().item()) == 0.0
+    assert float(w_grad[active_mask].abs().max().item()) > 0.0
+
+    # Active-atom "sum" equals n_active * "mean", and w_ufeat scales linearly.
+    out_sum = model.compute_pretrain_loss(
+        h.detach(),
+        masked_pos,
+        tgt_root,
+        tgt_upos,
+        tgt_ufeat,
+        labse,
+        sampler,
+        exclude_ids=[0, 1],
+        k_neg=4,
+        w_root=0.0,
+        w_upos=0.0,
+        w_ufeat=2.5,
+        active_ufeat_mask=active_mask,
+        ufeat_norm="sum",
+        generator=torch.Generator().manual_seed(99),
+    )
+    assert out_sum["loss_ufeat"].item() == pytest.approx(
+        out_mean["loss_ufeat"].item() * len(active_ids), rel=1e-5
+    )
+    assert out_sum["loss"].item() == pytest.approx(2.5 * out_sum["loss_ufeat"].item(), rel=1e-5)
+
+    with pytest.raises(ValueError, match="active_ufeat_mask shape"):
+        model.compute_pretrain_loss(
+            h.detach(),
+            masked_pos,
+            tgt_root,
+            tgt_upos,
+            tgt_ufeat,
+            labse,
+            sampler,
+            active_ufeat_mask=torch.ones(UFEAT_V2_DIM - 1, dtype=torch.bool),
+        )
+    with pytest.raises(ValueError, match="invalid ufeat_norm"):
+        model.compute_pretrain_loss(
+            h.detach(),
+            masked_pos,
+            tgt_root,
+            tgt_upos,
+            tgt_ufeat,
+            labse,
+            sampler,
+            ufeat_norm="bogus",
         )

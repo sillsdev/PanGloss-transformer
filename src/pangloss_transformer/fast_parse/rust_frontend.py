@@ -54,10 +54,12 @@ _MAX_HEADER_BYTES = 100 * 1024 * 1024
 
 try:
     from safetensors import numpy as _st_numpy  # type: ignore[import-not-found]
+    from safetensors import safe_open as _st_safe_open  # type: ignore[import-not-found]
 
     _HAS_SAFETENSORS_PKG = True
 except ImportError:  # pragma: no cover - exercised in core CI without safetensors
     _st_numpy = None
+    _st_safe_open = None
     _HAS_SAFETENSORS_PKG = False
 
 
@@ -143,13 +145,21 @@ def read_safetensors(
     path: str | Path,
     *,
     use_safetensors_pkg: bool = True,
-) -> dict[str, np.ndarray]:
+    return_metadata: bool = False,
+) -> dict[str, np.ndarray] | tuple[dict[str, np.ndarray], dict[str, str]]:
     """Load a ``.safetensors`` file, preferring the ``safetensors`` package when installed."""
     if use_safetensors_pkg and _HAS_SAFETENSORS_PKG:
-        return dict(_st_numpy.load_file(str(path)))
-    result = read_safetensors_pure(path, return_metadata=False)
-    assert isinstance(result, dict)
-    return result
+        if return_metadata and _st_safe_open is not None:
+            with _st_safe_open(str(path), framework="numpy") as fh:
+                raw_meta = fh.metadata() or {}
+                meta = {str(k): str(v) for k, v in raw_meta.items()}
+                tensors = {k: fh.get_tensor(k) for k in fh.keys()}
+            return tensors, meta
+        loaded = dict(_st_numpy.load_file(str(path)))
+        if return_metadata:
+            return loaded, {}
+        return loaded
+    return read_safetensors_pure(path, return_metadata=return_metadata)
 
 
 def write_safetensors_pure(

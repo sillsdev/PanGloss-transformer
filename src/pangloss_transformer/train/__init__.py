@@ -24,6 +24,7 @@ _EXPORTS: dict[str, str] = {
     "build_non_special_root_mask": "finetune",
     "build_root_anchor_weights": "finetune",
     "calibrate_unseen_root_bias": "finetune",
+    "compute_shard_counts": "pretrain",
     "compute_shard_ufeat_counts": "pretrain",
     "compute_target_train_counts": "finetune",
     "count_frozen_unseen_rows": "finetune",
