@@ -321,10 +321,26 @@ def compute_shard_ufeat_counts(
 def _validate_ffn_weight_decay(ffn_weight_decay: float | None) -> float | None:
     if ffn_weight_decay is None:
         return None
+    if isinstance(ffn_weight_decay, bool):
+        raise ValueError(
+            f"ffn_weight_decay={ffn_weight_decay!r} must be a non-negative float, not bool"
+        )
     val = float(ffn_weight_decay)
     if not math.isfinite(val) or val < 0.0:
         raise ValueError(f"ffn_weight_decay={ffn_weight_decay} must be finite and >= 0")
     return val
+
+
+def _infer_ckpt_ffn_weight_decay(ckpt: Mapping[str, Any]) -> float | None:
+    """Infer ``ffn_weight_decay`` from checkpoint metrics or optimizer param groups."""
+    raw = (ckpt.get("metrics") or {}).get("ffn_weight_decay")
+    if raw is not None:
+        return _validate_ffn_weight_decay(raw)
+    opt_state = ckpt.get("optimizer_state") or {}
+    for pg in opt_state.get("param_groups") or ():
+        if isinstance(pg, Mapping) and pg.get("group_name") == "ffn_decay":
+            return _validate_ffn_weight_decay(pg.get("weight_decay"))
+    return None
 
 
 def _load_optimizer_and_scheduler_state(
@@ -1106,7 +1122,13 @@ def _run_wsd_training_loop(
                             ufeat_counts=ufeat_counts,
                             uslot_counts=uslot_counts,
                             uord_counts=uord_counts,
-                            metrics={"lr_scale": last_lr_scale, "tokens_seen": tokens_seen},
+                            metrics={
+                                "lr_scale": last_lr_scale,
+                                "tokens_seen": tokens_seen,
+                                "ffn_weight_decay": (
+                                    None if ffn_weight_decay is None else float(ffn_weight_decay)
+                                ),
+                            },
                             extra=extra_meta,
                         )
                         milestone_paths.append(str(mp))
@@ -1137,7 +1159,13 @@ def _run_wsd_training_loop(
                             ufeat_counts=ufeat_counts,
                             uslot_counts=uslot_counts,
                             uord_counts=uord_counts,
-                            metrics={"lr_scale": last_lr_scale, "tokens_seen": tokens_seen},
+                            metrics={
+                                "lr_scale": last_lr_scale,
+                                "tokens_seen": tokens_seen,
+                                "ffn_weight_decay": (
+                                    None if ffn_weight_decay is None else float(ffn_weight_decay)
+                                ),
+                            },
                             extra=extra_meta,
                         )
                         wsd_milestone_paths.append(str(mp))
@@ -1307,8 +1335,7 @@ def run_pretrain(
             raise ValueError(
                 f"invalid checkpoint schedule {eff_schedule!r}; expected 'wsd' or 'cosine'"
             )
-        ckpt_ffn_wd_raw = (ckpt.get("metrics") or {}).get("ffn_weight_decay")
-        saved_ffn_wd = float(ckpt_ffn_wd_raw) if ckpt_ffn_wd_raw is not None else None
+        saved_ffn_wd = _infer_ckpt_ffn_weight_decay(ckpt)
         eff_ffn_wd = saved_ffn_wd if eff_ffn_wd_arg is None else eff_ffn_wd_arg
         optimizer = _make_adamw(
             model.param_groups(
@@ -1559,8 +1586,7 @@ def run_cooldown(
         exclude_ids=exclude_ids,
     ).to(device)
 
-    ckpt_ffn_wd_raw = (ckpt.get("metrics") or {}).get("ffn_weight_decay")
-    saved_ffn_wd = float(ckpt_ffn_wd_raw) if ckpt_ffn_wd_raw is not None else None
+    saved_ffn_wd = _infer_ckpt_ffn_weight_decay(ckpt)
     eff_ffn_wd = saved_ffn_wd if eff_ffn_wd_arg is None else eff_ffn_wd_arg
     optimizer = _make_adamw(
         model.param_groups(lr=1e-4, weight_decay=0.01, ffn_weight_decay=eff_ffn_wd),

@@ -660,10 +660,21 @@ def test_ffn_weight_decay_splits_groups_and_wires_pretrain_cooldown(tmp_path: Pa
         model.param_groups(lr=1e-3, weight_decay=0.01, ffn_weight_decay=-0.01)
     with pytest.raises(ValueError, match="ffn_weight_decay"):
         model.param_groups(lr=1e-3, weight_decay=0.01, ffn_weight_decay=float("nan"))
+    with pytest.raises(ValueError, match="ffn_weight_decay"):
+        model.param_groups(lr=1e-3, weight_decay=0.01, ffn_weight_decay=True)
 
     # End-to-end pretrain -> resume -> cooldown wiring.
     data_dir = tmp_path / "shards"
     _write_synthetic_shards(data_dir, n_roots=24, n_sents=16, sent_len=6)
+
+    with pytest.raises(ValueError, match="ffn_weight_decay"):
+        run_pretrain(
+            data_dir=data_dir,
+            out_dir=tmp_path / "pre_bad_bool",
+            mock_labse=True,
+            ffn_weight_decay=True,  # type: ignore[arg-type]
+            device_str="cpu",
+        )
 
     pre_dir = tmp_path / "pre_split"
     res_pre = run_pretrain(
@@ -683,7 +694,8 @@ def test_ffn_weight_decay_splits_groups_and_wires_pretrain_cooldown(tmp_path: Pa
         batch_size=4,
         max_steps=2,
         k_neg=8,
-        milestones=[],
+        milestones=[4],
+        wsd_milestones=[24],
         log_every=0,
         device_str="cpu",
     )
@@ -695,6 +707,41 @@ def test_ffn_weight_decay_splits_groups_and_wires_pretrain_cooldown(tmp_path: Pa
     assert len(ffn_pg) == 1
     assert ffn_pg[0]["weight_decay"] == pytest.approx(0.05)
     assert pre_pgs[0]["weight_decay"] == pytest.approx(0.01)
+
+    # Both sentence and token milestones record ffn_weight_decay and enter cooldown cleanly.
+    sent_ms = pre_dir / "stable_4.pt"
+    tok_ms = pre_dir / "stable_tok_24.pt"
+    for ms_path in (sent_ms, tok_ms):
+        ms_ckpt = torch.load(ms_path, map_location="cpu", weights_only=False)
+        assert ms_ckpt["metrics"]["ffn_weight_decay"] == pytest.approx(0.05)
+    res_tok_cool = run_cooldown(
+        from_ckpt=tok_ms,
+        out_ckpt=tmp_path / "cool_from_tok_ms.pt",
+        mock_labse=True,
+        cooldown_steps=1,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_tok_cool["ffn_weight_decay"] == pytest.approx(0.05)
+
+    # Legacy milestone missing metrics["ffn_weight_decay"] falls back to optimizer group_name.
+    legacy_ms = tmp_path / "legacy_tok_ms.pt"
+    legacy_obj = torch.load(tok_ms, map_location="cpu", weights_only=False)
+    legacy_obj["metrics"].pop("ffn_weight_decay", None)
+    torch.save(legacy_obj, legacy_ms)
+    res_legacy_cool = run_cooldown(
+        from_ckpt=legacy_ms,
+        out_ckpt=tmp_path / "cool_from_legacy_ms.pt",
+        mock_labse=True,
+        cooldown_steps=1,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_legacy_cool["ffn_weight_decay"] == pytest.approx(0.05)
 
     # Resume with ffn_weight_decay=None preserves the 4-group split and 0.05 decay.
     resumed_dir = tmp_path / "pre_resumed"

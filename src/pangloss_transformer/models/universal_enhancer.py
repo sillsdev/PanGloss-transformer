@@ -439,6 +439,10 @@ class UniversalMorphEnhancer(nn.Module):
         default 3-group layout for full checkpoint compatibility.
         """
         if ffn_weight_decay is not None:
+            if isinstance(ffn_weight_decay, bool):
+                raise ValueError(
+                    f"ffn_weight_decay={ffn_weight_decay!r} must be a non-negative float, not bool"
+                )
             ffn_wd = float(ffn_weight_decay)
             if not math.isfinite(ffn_wd) or ffn_wd < 0.0:
                 raise ValueError(
