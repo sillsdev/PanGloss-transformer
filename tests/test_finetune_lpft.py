@@ -344,3 +344,82 @@ def test_finetune_validation_errors(tmp_path: Path) -> None:
             morph_anchor_weight=-1.0,
             device_str="cpu",
         )
+
+
+def test_target_sentence_dataset_wrap_bos_eos_and_eval_parity() -> None:
+    from pangloss_transformer.models.backbone import EnhancerConfig, TargetMorphEnhancer
+    from pangloss_transformer.models.vocab import ID_BOS, ID_EOS
+    from pangloss_transformer.train.finetune import (
+        TargetSentenceDataset,
+        eval_unseen_root_nll,
+        eval_verse_split,
+    )
+
+    bundle, vocab = _build_bundle()
+    sents = bundle["train"][:2]
+    n_words = sum(len(s) for s in sents)
+
+    ds_wrapped = TargetSentenceDataset(sents, vocab, wrap_bos_eos=True)
+    assert ds_wrapped.wrap_bos_eos is True
+    assert ds_wrapped.sent_lens == [len(s) + 2 for s in sents]
+    for si in range(ds_wrapped.n_sents):
+        s0 = ds_wrapped.sent_tok_offsets[si]
+        s1 = ds_wrapped.sent_tok_offsets[si + 1]
+        assert ds_wrapped.tok_is_tgt[s0] is False
+        assert ds_wrapped.tok_is_tgt[s1 - 1] is False
+        r_bos = ds_wrapped.tok_rd_offsets[s0]
+        r_eos = ds_wrapped.tok_rd_offsets[s1 - 1]
+        assert int(ds_wrapped.rd["root_id"][r_bos].item()) == ID_BOS
+        assert int(ds_wrapped.rd["pos_id"][r_bos].item()) == ID_BOS
+        assert int(ds_wrapped.rd["root_pos_id"][r_bos].item()) == ID_BOS
+        assert int(ds_wrapped.rd["root_id"][r_eos].item()) == ID_EOS
+        assert int(ds_wrapped.rd["pos_id"][r_eos].item()) == ID_EOS
+        assert int(ds_wrapped.rd["root_pos_id"][r_eos].item()) == ID_EOS
+
+    # Even explicit masked_override on BOS/EOS positions must never mask or score them.
+    override = {(0, 0): True, (0, ds_wrapped.sent_lens[0] - 1): True}
+    assert ds_wrapped.make_batch([0], masked_override=override) is None
+    override_with_word = {(0, 0): True, (0, 1): True, (0, ds_wrapped.sent_lens[0] - 1): True}
+    batch = ds_wrapped.make_batch([0], masked_override=override_with_word)
+    assert batch is not None
+    assert batch["n_tgt"] == 1
+    assert batch["tgt_t"].tolist() == [1]
+    assert bool(batch["masked_pos"][0, 0].item()) is False
+    assert bool(batch["masked_pos"][0, ds_wrapped.sent_lens[0] - 1].item()) is False
+
+    # Evaluation counts only word tokens (never BOS/EOS).
+    net = TargetMorphEnhancer(EnhancerConfig(d_model=32, n_layers=1, n_heads=4, d_ff=64), vocab)
+    ev = eval_verse_split(net, ds_wrapped, batch_size=4, n_passes=4)
+    assert ev["n_toks"] == n_words
+    unseen_rid = vocab.root_to_id["r:dog"]
+    ev_u = eval_unseen_root_nll(net, ds_wrapped, {unseen_rid}, batch_size=4, n_passes=4)
+    assert ev_u["n_unseen_toks"] == 2
+
+    # wrap_bos_eos=False preserves exact unwrapped sentence lengths.
+    ds_raw = TargetSentenceDataset(sents, vocab, wrap_bos_eos=False)
+    assert ds_raw.wrap_bos_eos is False
+    assert ds_raw.sent_lens == [len(s) for s in sents]
+    ev_raw = eval_verse_split(net, ds_raw, batch_size=4, n_passes=4)
+    assert ev_raw["n_toks"] == n_words
+
+    res_default = run_finetune(
+        lang="swh",
+        data_bundle=bundle,
+        arm="scratch",
+        seed=42,
+        epochs=1,
+        batch_size=2,
+        device_str="cpu",
+    )
+    assert res_default["wrap_bos_eos"] is True
+    res_nowrap = run_finetune(
+        lang="swh",
+        data_bundle=bundle,
+        arm="scratch",
+        seed=42,
+        epochs=1,
+        batch_size=2,
+        wrap_bos_eos=False,
+        device_str="cpu",
+    )
+    assert res_nowrap["wrap_bos_eos"] is False

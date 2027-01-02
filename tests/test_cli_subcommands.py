@@ -50,6 +50,12 @@ def test_subcommand_help_works_without_torch(
     assert "usage:" in captured.out
     if argv[0] in ("pretrain", "cooldown"):
         assert "--ffn-weight-decay" in captured.out
+        assert "--embed-weight-decay" in captured.out
+        assert "--attn-weight-decay" in captured.out
+    if argv[0] == "cooldown":
+        assert "--cooldown-wd-scale" in captured.out
+    if argv[0] == "finetune":
+        assert "--no-wrap-bos-eos" in captured.out
 
 
 def test_eval_pareto_formats_wrapped_and_list_json(

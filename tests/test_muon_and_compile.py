@@ -219,7 +219,7 @@ def test_finetune_forward_cand_lps_uses_module_forward_for_compile() -> None:
     )
     net.eval()
     ds = TargetSentenceDataset(sents, vocab, device="cpu")
-    batch = ds.make_batch([0], masked_override={(0, 0): True})
+    batch = ds.make_batch([0], masked_override={(0, 1): True})
     assert batch is not None
 
     # Mirror OptimizedModule: attribute lookups delegate to _orig_mod, while __call__ hits forward.

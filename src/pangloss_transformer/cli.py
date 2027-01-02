@@ -498,6 +498,8 @@ def _cmd_pretrain(args: argparse.Namespace) -> int:
             lr=args.lr,
             weight_decay=args.weight_decay,
             ffn_weight_decay=args.ffn_weight_decay,
+            embed_weight_decay=args.embed_weight_decay,
+            attn_weight_decay=args.attn_weight_decay,
             warmup_steps=args.warmup_steps,
             min_lr_ratio=args.min_lr_ratio,
             schedule=args.schedule,
@@ -563,6 +565,9 @@ def _cmd_cooldown(args: argparse.Namespace) -> int:
             mask_inactive_ufeat=bool(args.mask_inactive_ufeat),
             ufeat_norm=args.ufeat_norm,
             ffn_weight_decay=args.ffn_weight_decay,
+            embed_weight_decay=args.embed_weight_decay,
+            attn_weight_decay=args.attn_weight_decay,
+            cooldown_wd_scale=args.cooldown_wd_scale,
             log_every=args.log_every,
             compile_model=bool(args.compile),
             inductor_cache_dir=args.inductor_cache_dir,
@@ -608,6 +613,7 @@ def _cmd_finetune(args: argparse.Namespace) -> int:
             min_ufeat_count=args.min_ufeat_count,
             affix_compose=args.affix_compose,
             overwrite_gloss_seeds=bool(args.overwrite_gloss_seeds),
+            wrap_bos_eos=bool(args.wrap_bos_eos),
             eval_every=args.eval_every,
             export_pgmlm1_path=args.export_pgmlm1,
             grammar_hash_str=args.grammar_hash,
@@ -1257,6 +1263,24 @@ def build_parser() -> argparse.ArgumentParser:
             "(defaults to --weight-decay)."
         ),
     )
+    pretrain_parser.add_argument(
+        "--embed-weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional separate decoupled weight decay for E_mask, E_upos, E_ufeat, "
+            "E_uslot, E_uord, E_root_upos, W_sem_64, and W_sem_out."
+        ),
+    )
+    pretrain_parser.add_argument(
+        "--attn-weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional separate decoupled weight decay for "
+            "blocks.*.self_attn.{qkv,out}.weight."
+        ),
+    )
     pretrain_parser.add_argument("--warmup-steps", type=int, default=2000)
     pretrain_parser.add_argument("--min-lr-ratio", type=float, default=0.08)
     pretrain_parser.add_argument(
@@ -1328,6 +1352,27 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional separate weight decay for 2D SwiGLU FFN weights.",
     )
+    cooldown_parser.add_argument(
+        "--embed-weight-decay",
+        type=float,
+        default=None,
+        help="Optional separate decoupled weight decay for embeddings and sem projections.",
+    )
+    cooldown_parser.add_argument(
+        "--attn-weight-decay",
+        type=float,
+        default=None,
+        help="Optional separate decoupled weight decay for attention qkv/out weights.",
+    )
+    cooldown_parser.add_argument(
+        "--cooldown-wd-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Multiplier applied to all param-group weight decays during cooldown "
+            "(e.g. 0.0 or 0.1)."
+        ),
+    )
     cooldown_parser.add_argument("--log-every", type=int, default=50)
     cooldown_parser.add_argument("--compile", action="store_true")
     cooldown_parser.add_argument("--inductor-cache-dir", default=None)
@@ -1365,6 +1410,13 @@ def build_parser() -> argparse.ArgumentParser:
     finetune_parser.add_argument("--min-ufeat-count", type=int, default=100)
     finetune_parser.add_argument("--affix-compose", default=None)
     finetune_parser.add_argument("--overwrite-gloss-seeds", action="store_true")
+    finetune_parser.add_argument(
+        "--no-wrap-bos-eos",
+        dest="wrap_bos_eos",
+        action="store_false",
+        default=True,
+        help="Disable prepending/appending <BOS>/<EOS> tokens in TargetSentenceDataset.",
+    )
     finetune_parser.add_argument("--eval-every", type=int, default=5)
     finetune_parser.add_argument("--export-pgmlm1", default=None)
     finetune_parser.add_argument("--grammar-hash", default=None)

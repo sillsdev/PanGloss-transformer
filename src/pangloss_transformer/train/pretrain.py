@@ -318,29 +318,72 @@ def compute_shard_ufeat_counts(
     return compute_shard_counts(data_dir, n_ufeat=n_ufeat)["ufeat_counts"]
 
 
-def _validate_ffn_weight_decay(ffn_weight_decay: float | None) -> float | None:
-    if ffn_weight_decay is None:
+def _validate_optional_wd(value: float | None, name: str) -> float | None:
+    if value is None:
         return None
-    if isinstance(ffn_weight_decay, bool):
-        raise ValueError(
-            f"ffn_weight_decay={ffn_weight_decay!r} must be a non-negative float, not bool"
-        )
-    val = float(ffn_weight_decay)
+    if isinstance(value, bool):
+        raise ValueError(f"{name}={value!r} must be a non-negative float, not bool")
+    val = float(value)
     if not math.isfinite(val) or val < 0.0:
-        raise ValueError(f"ffn_weight_decay={ffn_weight_decay} must be finite and >= 0")
+        raise ValueError(f"{name}={value} must be finite and >= 0")
     return val
+
+
+def _validate_ffn_weight_decay(ffn_weight_decay: float | None) -> float | None:
+    return _validate_optional_wd(ffn_weight_decay, "ffn_weight_decay")
+
+
+def _validate_embed_weight_decay(embed_weight_decay: float | None) -> float | None:
+    return _validate_optional_wd(embed_weight_decay, "embed_weight_decay")
+
+
+def _validate_attn_weight_decay(attn_weight_decay: float | None) -> float | None:
+    return _validate_optional_wd(attn_weight_decay, "attn_weight_decay")
+
+
+def _validate_cooldown_wd_scale(cooldown_wd_scale: float) -> float:
+    if isinstance(cooldown_wd_scale, bool):
+        raise ValueError(
+            f"cooldown_wd_scale={cooldown_wd_scale!r} must be a non-negative float, not bool"
+        )
+    val = float(cooldown_wd_scale)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"cooldown_wd_scale={cooldown_wd_scale} must be finite and >= 0")
+    return val
+
+
+def _infer_ckpt_group_weight_decay(
+    ckpt: Mapping[str, Any], *, metric_key: str, group_name: str
+) -> float | None:
+    raw = (ckpt.get("metrics") or {}).get(metric_key)
+    if raw is not None:
+        return _validate_optional_wd(raw, metric_key)
+    opt_state = ckpt.get("optimizer_state") or {}
+    for pg in opt_state.get("param_groups") or ():
+        if isinstance(pg, Mapping) and pg.get("group_name") == group_name:
+            return _validate_optional_wd(pg.get("weight_decay"), metric_key)
+    return None
 
 
 def _infer_ckpt_ffn_weight_decay(ckpt: Mapping[str, Any]) -> float | None:
     """Infer ``ffn_weight_decay`` from checkpoint metrics or optimizer param groups."""
-    raw = (ckpt.get("metrics") or {}).get("ffn_weight_decay")
-    if raw is not None:
-        return _validate_ffn_weight_decay(raw)
-    opt_state = ckpt.get("optimizer_state") or {}
-    for pg in opt_state.get("param_groups") or ():
-        if isinstance(pg, Mapping) and pg.get("group_name") == "ffn_decay":
-            return _validate_ffn_weight_decay(pg.get("weight_decay"))
-    return None
+    return _infer_ckpt_group_weight_decay(
+        ckpt, metric_key="ffn_weight_decay", group_name="ffn_decay"
+    )
+
+
+def _infer_ckpt_embed_weight_decay(ckpt: Mapping[str, Any]) -> float | None:
+    """Infer ``embed_weight_decay`` from checkpoint metrics or optimizer param groups."""
+    return _infer_ckpt_group_weight_decay(
+        ckpt, metric_key="embed_weight_decay", group_name="embed_decay"
+    )
+
+
+def _infer_ckpt_attn_weight_decay(ckpt: Mapping[str, Any]) -> float | None:
+    """Infer ``attn_weight_decay`` from checkpoint metrics or optimizer param groups."""
+    return _infer_ckpt_group_weight_decay(
+        ckpt, metric_key="attn_weight_decay", group_name="attn_decay"
+    )
 
 
 def _load_optimizer_and_scheduler_state(
@@ -354,15 +397,33 @@ def _load_optimizer_and_scheduler_state(
     target_lr: float,
     target_wd: float,
     target_ffn_wd: float | None,
+    saved_embed_wd: float | None = None,
+    saved_attn_wd: float | None = None,
+    target_embed_wd: float | None = None,
+    target_attn_wd: float | None = None,
 ) -> None:
-    """Load optimizer/scheduler states, migrating AdamW groups if FFN split changed."""
+    """Load optimizer/scheduler states, migrating AdamW groups if WD splits changed."""
     saved_pgs = opt_state.get("param_groups", [])
-    if len(saved_pgs) == len(optimizer.param_groups):
+    saved_group_names = [pg.get("group_name") for pg in saved_pgs]
+    target_group_names = [pg.get("group_name") for pg in optimizer.param_groups]
+    same_layout = (
+        len(saved_pgs) == len(optimizer.param_groups)
+        and saved_group_names == target_group_names
+        and all(
+            len(spg["params"]) == len(tpg["params"])
+            for spg, tpg in zip(saved_pgs, optimizer.param_groups, strict=True)
+        )
+    )
+    if same_layout:
         optimizer.load_state_dict(dict(opt_state))
         scheduler.load_state_dict(sched_state)
     else:
         old_groups = model.param_groups(
-            lr=target_lr, weight_decay=target_wd, ffn_weight_decay=saved_ffn_wd
+            lr=target_lr,
+            weight_decay=target_wd,
+            ffn_weight_decay=saved_ffn_wd,
+            embed_weight_decay=saved_embed_wd,
+            attn_weight_decay=saved_attn_wd,
         )
         saved_base_lrs = list(sched_state.get("base_lrs", []))
         if (
@@ -397,9 +458,9 @@ def _load_optimizer_and_scheduler_state(
                     new_states[cursor] = saved_states[old_pid]
                 new_ids.append(cursor)
                 cursor += 1
-            pg_copy = {k: v for k, v in first_old_sg.items() if k != "params"}
-            if pg.get("group_name") == "ffn_decay":
-                pg_copy["group_name"] = "ffn_decay"
+            pg_copy = {k: v for k, v in first_old_sg.items() if k not in ("params", "group_name")}
+            if pg.get("group_name") is not None:
+                pg_copy["group_name"] = pg["group_name"]
             pg_copy["params"] = new_ids
             new_pgs.append(pg_copy)
             new_base_lrs.append(first_old_blr)
@@ -407,10 +468,18 @@ def _load_optimizer_and_scheduler_state(
         scheduler.load_state_dict(sched_state)
         scheduler.base_lrs = new_base_lrs
 
+    target_overrides: dict[str, float] = {}
     if target_ffn_wd is not None:
+        target_overrides["ffn_decay"] = float(target_ffn_wd)
+    if target_embed_wd is not None:
+        target_overrides["embed_decay"] = float(target_embed_wd)
+    if target_attn_wd is not None:
+        target_overrides["attn_decay"] = float(target_attn_wd)
+    if target_overrides:
         for pg in optimizer.param_groups:
-            if pg.get("group_name") == "ffn_decay":
-                pg["weight_decay"] = float(target_ffn_wd)
+            gname = pg.get("group_name")
+            if gname in target_overrides:
+                pg["weight_decay"] = target_overrides[gname]
 
 
 def _make_adamw(
@@ -902,6 +971,9 @@ def _run_wsd_training_loop(
     mask_inactive_ufeat: bool = False,
     ufeat_norm: str = "mean",
     ffn_weight_decay: float | None = None,
+    embed_weight_decay: float | None = None,
+    attn_weight_decay: float | None = None,
+    cooldown_wd_scale: float | None = None,
     schedule: str = "wsd",
     seed: int,
     py_rng: random.Random,
@@ -1128,6 +1200,16 @@ def _run_wsd_training_loop(
                                 "ffn_weight_decay": (
                                     None if ffn_weight_decay is None else float(ffn_weight_decay)
                                 ),
+                                "embed_weight_decay": (
+                                    None
+                                    if embed_weight_decay is None
+                                    else float(embed_weight_decay)
+                                ),
+                                "attn_weight_decay": (
+                                    None
+                                    if attn_weight_decay is None
+                                    else float(attn_weight_decay)
+                                ),
                             },
                             extra=extra_meta,
                         )
@@ -1164,6 +1246,16 @@ def _run_wsd_training_loop(
                                 "tokens_seen": tokens_seen,
                                 "ffn_weight_decay": (
                                     None if ffn_weight_decay is None else float(ffn_weight_decay)
+                                ),
+                                "embed_weight_decay": (
+                                    None
+                                    if embed_weight_decay is None
+                                    else float(embed_weight_decay)
+                                ),
+                                "attn_weight_decay": (
+                                    None
+                                    if attn_weight_decay is None
+                                    else float(attn_weight_decay)
                                 ),
                             },
                             extra=extra_meta,
@@ -1212,8 +1304,15 @@ def _run_wsd_training_loop(
         "mask_inactive_ufeat": bool(mask_inactive_ufeat),
         "ufeat_norm": ufeat_norm,
         "ffn_weight_decay": None if ffn_weight_decay is None else float(ffn_weight_decay),
+        "embed_weight_decay": None if embed_weight_decay is None else float(embed_weight_decay),
+        "attn_weight_decay": None if attn_weight_decay is None else float(attn_weight_decay),
+        "final_weight_decays": [
+            round(float(pg["weight_decay"]), 10) for pg in optimizer.param_groups
+        ],
         "qk_norm": bool(model.cfg.qk_norm),
     }
+    if cooldown_wd_scale is not None:
+        metrics["cooldown_wd_scale"] = float(cooldown_wd_scale)
 
     if out_ckpt is not None:
         _save_pretrain_checkpoint(
@@ -1269,6 +1368,8 @@ def run_pretrain(
     lr: float = 3e-4,
     weight_decay: float = 0.01,
     ffn_weight_decay: float | None = None,
+    embed_weight_decay: float | None = None,
+    attn_weight_decay: float | None = None,
     warmup_steps: int = 2000,
     min_lr_ratio: float = 0.08,
     schedule: str | None = None,
@@ -1297,6 +1398,8 @@ def run_pretrain(
     if schedule is not None and schedule not in ("wsd", "cosine"):
         raise ValueError(f"invalid schedule {schedule!r}; expected 'wsd' or 'cosine'")
     eff_ffn_wd_arg = _validate_ffn_weight_decay(ffn_weight_decay)
+    eff_embed_wd_arg = _validate_embed_weight_decay(embed_weight_decay)
+    eff_attn_wd_arg = _validate_attn_weight_decay(attn_weight_decay)
     enable_fast_cuda(inductor_cache_dir=inductor_cache_dir)
     device = _resolve_device(device_str)
     is_cuda = device.type == "cuda"
@@ -1336,10 +1439,18 @@ def run_pretrain(
                 f"invalid checkpoint schedule {eff_schedule!r}; expected 'wsd' or 'cosine'"
             )
         saved_ffn_wd = _infer_ckpt_ffn_weight_decay(ckpt)
+        saved_embed_wd = _infer_ckpt_embed_weight_decay(ckpt)
+        saved_attn_wd = _infer_ckpt_attn_weight_decay(ckpt)
         eff_ffn_wd = saved_ffn_wd if eff_ffn_wd_arg is None else eff_ffn_wd_arg
+        eff_embed_wd = saved_embed_wd if eff_embed_wd_arg is None else eff_embed_wd_arg
+        eff_attn_wd = saved_attn_wd if eff_attn_wd_arg is None else eff_attn_wd_arg
         optimizer = _make_adamw(
             model.param_groups(
-                lr=lr, weight_decay=weight_decay, ffn_weight_decay=eff_ffn_wd
+                lr=lr,
+                weight_decay=weight_decay,
+                ffn_weight_decay=eff_ffn_wd,
+                embed_weight_decay=eff_embed_wd,
+                attn_weight_decay=eff_attn_wd,
             ),
             is_cuda=is_cuda,
         )
@@ -1354,6 +1465,10 @@ def run_pretrain(
             target_lr=lr,
             target_wd=weight_decay,
             target_ffn_wd=eff_ffn_wd,
+            saved_embed_wd=saved_embed_wd,
+            saved_attn_wd=saved_attn_wd,
+            target_embed_wd=eff_embed_wd,
+            target_attn_wd=eff_attn_wd,
         )
         start_step = int(ckpt["step"])
         start_sents = int(ckpt["sents_seen"])
@@ -1408,10 +1523,16 @@ def run_pretrain(
             max_delta_roots=max_delta_roots,
         )
         eff_ffn_wd = eff_ffn_wd_arg
+        eff_embed_wd = eff_embed_wd_arg
+        eff_attn_wd = eff_attn_wd_arg
         model = UniversalMorphEnhancer(cfg, root_freqs=freqs).to(device)
         optimizer = _make_adamw(
             model.param_groups(
-                lr=lr, weight_decay=weight_decay, ffn_weight_decay=eff_ffn_wd
+                lr=lr,
+                weight_decay=weight_decay,
+                ffn_weight_decay=eff_ffn_wd,
+                embed_weight_decay=eff_embed_wd,
+                attn_weight_decay=eff_attn_wd,
             ),
             is_cuda=is_cuda,
         )
@@ -1485,6 +1606,8 @@ def run_pretrain(
         mask_inactive_ufeat=mask_inactive_ufeat,
         ufeat_norm=ufeat_norm,
         ffn_weight_decay=eff_ffn_wd,
+        embed_weight_decay=eff_embed_wd,
+        attn_weight_decay=eff_attn_wd,
         schedule=eff_schedule,
         seed=seed,
         py_rng=py_rng,
@@ -1530,6 +1653,9 @@ def run_cooldown(
     mask_inactive_ufeat: bool = False,
     ufeat_norm: str = "mean",
     ffn_weight_decay: float | None = None,
+    embed_weight_decay: float | None = None,
+    attn_weight_decay: float | None = None,
+    cooldown_wd_scale: float = 1.0,
     log_every: int = 50,
     compile_model: bool = False,
     inductor_cache_dir: str | None = None,
@@ -1539,6 +1665,9 @@ def run_cooldown(
     src_p = Path(from_ckpt).resolve()
     dst_p = Path(out_ckpt).resolve()
     eff_ffn_wd_arg = _validate_ffn_weight_decay(ffn_weight_decay)
+    eff_embed_wd_arg = _validate_embed_weight_decay(embed_weight_decay)
+    eff_attn_wd_arg = _validate_attn_weight_decay(attn_weight_decay)
+    eff_cooldown_wd_scale = _validate_cooldown_wd_scale(cooldown_wd_scale)
     if src_p == dst_p:
         raise ValueError(
             f"--out-ckpt ({dst_p}) must differ from --from-ckpt ({src_p}) "
@@ -1587,9 +1716,19 @@ def run_cooldown(
     ).to(device)
 
     saved_ffn_wd = _infer_ckpt_ffn_weight_decay(ckpt)
+    saved_embed_wd = _infer_ckpt_embed_weight_decay(ckpt)
+    saved_attn_wd = _infer_ckpt_attn_weight_decay(ckpt)
     eff_ffn_wd = saved_ffn_wd if eff_ffn_wd_arg is None else eff_ffn_wd_arg
+    eff_embed_wd = saved_embed_wd if eff_embed_wd_arg is None else eff_embed_wd_arg
+    eff_attn_wd = saved_attn_wd if eff_attn_wd_arg is None else eff_attn_wd_arg
     optimizer = _make_adamw(
-        model.param_groups(lr=1e-4, weight_decay=0.01, ffn_weight_decay=eff_ffn_wd),
+        model.param_groups(
+            lr=1e-4,
+            weight_decay=0.01,
+            ffn_weight_decay=eff_ffn_wd,
+            embed_weight_decay=eff_embed_wd,
+            attn_weight_decay=eff_attn_wd,
+        ),
         is_cuda=is_cuda,
     )
     stable_sched = WSDScheduler(optimizer, warmup_steps=0, min_lr_ratio=min_lr_ratio)
@@ -1603,7 +1742,14 @@ def run_cooldown(
         target_lr=1e-4,
         target_wd=0.01,
         target_ffn_wd=eff_ffn_wd,
+        saved_embed_wd=saved_embed_wd,
+        saved_attn_wd=saved_attn_wd,
+        target_embed_wd=eff_embed_wd,
+        target_attn_wd=eff_attn_wd,
     )
+    if eff_cooldown_wd_scale != 1.0:
+        for pg in optimizer.param_groups:
+            pg["weight_decay"] = float(pg["weight_decay"]) * eff_cooldown_wd_scale
     if cooldown_steps is not None:
         decay_steps = max(1, int(cooldown_steps))
     elif cooldown_sents is not None:
@@ -1655,6 +1801,7 @@ def run_cooldown(
         "decay_style": decay_style,
         "decay_steps": decay_steps,
         "min_lr_ratio": min_lr_ratio,
+        "cooldown_wd_scale": eff_cooldown_wd_scale,
     }
     train_model = maybe_compile(model, enabled=compile_model, mode="default", dynamic=True)
     res = _run_wsd_training_loop(
@@ -1684,6 +1831,9 @@ def run_cooldown(
         mask_inactive_ufeat=mask_inactive_ufeat,
         ufeat_norm=ufeat_norm,
         ffn_weight_decay=eff_ffn_wd,
+        embed_weight_decay=eff_embed_wd,
+        attn_weight_decay=eff_attn_wd,
+        cooldown_wd_scale=eff_cooldown_wd_scale,
         schedule="wsd",
         seed=seed,
         py_rng=py_rng,
@@ -1751,6 +1901,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "(defaults to --weight-decay)."
         ),
     )
+    p_pre.add_argument(
+        "--embed-weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional separate decoupled weight decay for E_mask, E_upos, E_ufeat, "
+            "E_uslot, E_uord, E_root_upos, W_sem_64, and W_sem_out."
+        ),
+    )
+    p_pre.add_argument(
+        "--attn-weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional separate decoupled weight decay for "
+            "blocks.*.self_attn.{qkv,out}.weight."
+        ),
+    )
     p_pre.add_argument("--warmup-steps", type=int, default=2000)
     p_pre.add_argument("--min-lr-ratio", type=float, default=0.08)
     p_pre.add_argument(
@@ -1807,6 +1975,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Optional separate weight decay for 2D SwiGLU FFN weights.",
     )
+    p_cool.add_argument(
+        "--embed-weight-decay",
+        type=float,
+        default=None,
+        help="Optional separate decoupled weight decay for embeddings and sem projections.",
+    )
+    p_cool.add_argument(
+        "--attn-weight-decay",
+        type=float,
+        default=None,
+        help="Optional separate decoupled weight decay for attention qkv/out weights.",
+    )
+    p_cool.add_argument(
+        "--cooldown-wd-scale",
+        type=float,
+        default=1.0,
+        help=(
+            "Multiplier applied to all param-group weight decays during cooldown "
+            "(e.g. 0.0 or 0.1)."
+        ),
+    )
     p_cool.add_argument("--log-every", type=int, default=50)
     p_cool.add_argument("--compile", action="store_true")
     p_cool.add_argument("--inductor-cache-dir", default=None)
@@ -1841,6 +2030,8 @@ def main(argv: list[str] | None = None) -> int:
             lr=args.lr,
             weight_decay=args.weight_decay,
             ffn_weight_decay=args.ffn_weight_decay,
+            embed_weight_decay=args.embed_weight_decay,
+            attn_weight_decay=args.attn_weight_decay,
             warmup_steps=args.warmup_steps,
             min_lr_ratio=args.min_lr_ratio,
             schedule=args.schedule,
@@ -1888,6 +2079,9 @@ def main(argv: list[str] | None = None) -> int:
             mask_inactive_ufeat=args.mask_inactive_ufeat,
             ufeat_norm=args.ufeat_norm,
             ffn_weight_decay=args.ffn_weight_decay,
+            embed_weight_decay=args.embed_weight_decay,
+            attn_weight_decay=args.attn_weight_decay,
+            cooldown_wd_scale=args.cooldown_wd_scale,
             log_every=args.log_every,
             compile_model=args.compile,
             inductor_cache_dir=args.inductor_cache_dir,

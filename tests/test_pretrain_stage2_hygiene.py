@@ -827,3 +827,322 @@ def test_ffn_weight_decay_splits_groups_and_wires_pretrain_cooldown(tmp_path: Pa
     # AdamW step counter preserved across migration (2 pretrain + 2 cooldown = 4).
     first_ffn_pid = mig_ffn_pg[0]["params"][0]
     assert int(mig_ckpt["optimizer_state"]["state"][first_ffn_pid]["step"]) == 4
+
+
+def test_embed_and_attn_weight_decay_routing_and_persistence(tmp_path: Path) -> None:
+    cfg = UniversalEnhancerConfig(
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        n_roots=24,
+        qk_norm=True,
+    )
+    model = UniversalMorphEnhancer(cfg)
+
+    def _group_map(groups: list[dict]) -> dict[str, tuple[str | None, float]]:
+        id_to_name = {id(p): name for name, p in model.named_parameters()}
+        out: dict[str, tuple[str | None, float]] = {}
+        for g in groups:
+            for p in g["params"]:
+                out[id_to_name[id(p)]] = (g.get("group_name"), float(g["weight_decay"]))
+        return out
+
+    # Default: E_mask is 1D so it lands in nodecay (0.0).
+    gm_default = _group_map(model.param_groups(lr=1e-3, weight_decay=0.01))
+    assert gm_default["E_mask"] == (None, 0.0)
+    assert gm_default["E_upos.weight"] == (None, 0.01)
+    assert gm_default["W_sem_64.weight"] == (None, 0.01)
+    assert gm_default["blocks.0.self_attn.qkv.weight"] == (None, 0.01)
+
+    # Full 6-group split: ffn + embed + attn + default decay + nodecay + delta.
+    groups = model.param_groups(
+        lr=1e-3,
+        weight_decay=0.01,
+        ffn_weight_decay=0.10,
+        embed_weight_decay=0.05,
+        attn_weight_decay=0.02,
+    )
+    assert len(groups) == 6
+    gm = _group_map(groups)
+
+    embed_names = (
+        "E_mask",
+        "E_upos.weight",
+        "E_ufeat.weight",
+        "E_uslot.weight",
+        "E_uord.weight",
+        "E_root_upos.weight",
+        "W_sem_64.weight",
+        "W_sem_out.weight",
+    )
+    for ename in embed_names:
+        assert gm[ename] == ("embed_decay", 0.05), f"{ename}: {gm[ename]}"
+
+    for li in range(cfg.n_layers):
+        assert gm[f"blocks.{li}.self_attn.qkv.weight"] == ("attn_decay", 0.02)
+        assert gm[f"blocks.{li}.self_attn.out.weight"] == ("attn_decay", 0.02)
+        assert gm[f"blocks.{li}.ffn.w1.weight"] == ("ffn_decay", 0.10)
+        assert gm[f"blocks.{li}.ffn.w2.weight"] == ("ffn_decay", 0.10)
+        assert gm[f"blocks.{li}.ffn.w3.weight"] == ("ffn_decay", 0.10)
+        assert gm[f"blocks.{li}.norm1.weight"] == (None, 0.0)
+        assert gm[f"blocks.{li}.norm2.weight"] == (None, 0.0)
+        assert gm[f"blocks.{li}.self_attn.q_norm.weight"] == (None, 0.0)
+        assert gm[f"blocks.{li}.self_attn.k_norm.weight"] == (None, 0.0)
+
+    assert gm["emb_norm.weight"] == (None, 0.0)
+    assert gm["final_norm.weight"] == (None, 0.0)
+    assert gm["upos_head.bias"] == (None, 0.0)
+    assert gm["ufeat_head.bias"] == (None, 0.0)
+    assert gm["root_proj.weight"] == (None, 0.01)
+    assert gm["upos_head.weight"] == (None, 0.01)
+    assert gm["ufeat_head.weight"] == (None, 0.01)
+    assert gm["delta_root"] == (None, cfg.delta_wd)
+
+    # Confirm E_mask actually decays under decoupled AdamW when embed_weight_decay > 0.
+    with torch.no_grad():
+        model.E_mask.fill_(2.0)
+    init_norm = float(model.E_mask.norm().item())
+    opt = torch.optim.AdamW(
+        model.param_groups(lr=1e-2, weight_decay=0.01, embed_weight_decay=0.2)
+    )
+    model.E_mask.grad = torch.zeros_like(model.E_mask)
+    opt.step()
+    assert float(model.E_mask.norm().item()) < init_norm
+
+    # Reject bool, negative, and NaN values.
+    for kw_name in ("embed_weight_decay", "attn_weight_decay"):
+        for bad_val in (True, False, -0.01, float("nan"), float("inf")):
+            with pytest.raises(ValueError, match=kw_name):
+                model.param_groups(lr=1e-3, **{kw_name: bad_val})  # type: ignore[arg-type]
+
+    # End-to-end pretrain -> milestone persistence -> resume inference -> legacy fallback.
+    data_dir = tmp_path / "shards"
+    _write_synthetic_shards(data_dir, n_roots=24, n_sents=16, sent_len=6)
+
+    for kw_name in ("embed_weight_decay", "attn_weight_decay"):
+        with pytest.raises(ValueError, match=kw_name):
+            run_pretrain(
+                data_dir=data_dir,
+                out_dir=tmp_path / f"bad_{kw_name}",
+                mock_labse=True,
+                **{kw_name: True},  # type: ignore[arg-type]
+                device_str="cpu",
+            )
+
+    pre_dir = tmp_path / "pre_6grp"
+    res_pre = run_pretrain(
+        data_dir=data_dir,
+        out_dir=pre_dir,
+        mock_labse=True,
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        qk_norm=True,
+        weight_decay=0.01,
+        ffn_weight_decay=0.10,
+        embed_weight_decay=0.05,
+        attn_weight_decay=0.02,
+        warmup_steps=1,
+        batch_size=4,
+        max_steps=2,
+        k_neg=8,
+        milestones=[4],
+        wsd_milestones=[24],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_pre["ffn_weight_decay"] == pytest.approx(0.10)
+    assert res_pre["embed_weight_decay"] == pytest.approx(0.05)
+    assert res_pre["attn_weight_decay"] == pytest.approx(0.02)
+
+    for ms_name in ("stable_4.pt", "stable_tok_24.pt", "stable_last.pt"):
+        ms_ckpt = torch.load(pre_dir / ms_name, map_location="cpu", weights_only=False)
+        assert ms_ckpt["metrics"]["ffn_weight_decay"] == pytest.approx(0.10)
+        assert ms_ckpt["metrics"]["embed_weight_decay"] == pytest.approx(0.05)
+        assert ms_ckpt["metrics"]["attn_weight_decay"] == pytest.approx(0.02)
+
+    # Resume with None infers all three splits cleanly.
+    resumed_dir = tmp_path / "resumed_6grp"
+    res_resume = run_pretrain(
+        data_dir=data_dir,
+        out_dir=resumed_dir,
+        resume_ckpt=pre_dir / "stable_last.pt",
+        mock_labse=True,
+        sem_dim=16,
+        batch_size=4,
+        max_steps=1,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_resume["ffn_weight_decay"] == pytest.approx(0.10)
+    assert res_resume["embed_weight_decay"] == pytest.approx(0.05)
+    assert res_resume["attn_weight_decay"] == pytest.approx(0.02)
+
+    # Legacy checkpoint missing metrics keys falls back to optimizer group_name.
+    legacy_path = tmp_path / "legacy_embed_attn.pt"
+    legacy_obj = torch.load(pre_dir / "stable_tok_24.pt", map_location="cpu", weights_only=False)
+    for k in ("ffn_weight_decay", "embed_weight_decay", "attn_weight_decay"):
+        legacy_obj["metrics"].pop(k, None)
+    torch.save(legacy_obj, legacy_path)
+    res_legacy = run_cooldown(
+        from_ckpt=legacy_path,
+        out_ckpt=tmp_path / "cool_legacy_ea.pt",
+        mock_labse=True,
+        cooldown_steps=1,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_legacy["ffn_weight_decay"] == pytest.approx(0.10)
+    assert res_legacy["embed_weight_decay"] == pytest.approx(0.05)
+    assert res_legacy["attn_weight_decay"] == pytest.approx(0.02)
+
+    # Equal-length different split migration: embed-only (4 groups) -> attn-only (4 groups).
+    emb_only_dir = tmp_path / "emb_only"
+    run_pretrain(
+        data_dir=data_dir,
+        out_dir=emb_only_dir,
+        mock_labse=True,
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        embed_weight_decay=0.05,
+        warmup_steps=1,
+        batch_size=4,
+        max_steps=2,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    emb_ckpt = torch.load(emb_only_dir / "stable_last.pt", map_location="cpu", weights_only=False)
+    assert len(emb_ckpt["optimizer_state"]["param_groups"]) == 4
+
+    # Cooldown from embed-only adding attn_weight_decay produces 5 groups cleanly.
+    res_add_attn = run_cooldown(
+        from_ckpt=emb_only_dir / "stable_last.pt",
+        out_ckpt=tmp_path / "cool_emb_plus_attn.pt",
+        mock_labse=True,
+        cooldown_steps=1,
+        attn_weight_decay=0.03,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_add_attn["embed_weight_decay"] == pytest.approx(0.05)
+    assert res_add_attn["attn_weight_decay"] == pytest.approx(0.03)
+    add_attn_ckpt = torch.load(
+        tmp_path / "cool_emb_plus_attn.pt", map_location="cpu", weights_only=False
+    )
+    assert len(add_attn_ckpt["optimizer_state"]["param_groups"]) == 5
+
+
+def test_cooldown_wd_scale_scales_groups_without_mutating_plateau(tmp_path: Path) -> None:
+    import hashlib
+
+    data_dir = tmp_path / "shards"
+    _write_synthetic_shards(data_dir, n_roots=24, n_sents=16, sent_len=6)
+
+    pre_dir = tmp_path / "plateau"
+    run_pretrain(
+        data_dir=data_dir,
+        out_dir=pre_dir,
+        mock_labse=True,
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        delta_wd=1.0,
+        weight_decay=0.01,
+        ffn_weight_decay=0.10,
+        embed_weight_decay=0.05,
+        attn_weight_decay=0.02,
+        warmup_steps=1,
+        batch_size=4,
+        max_steps=2,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    plateau_path = pre_dir / "stable_last.pt"
+    plateau_sha_before = hashlib.sha256(plateau_path.read_bytes()).hexdigest()
+
+    for bad_scale in (True, False, -0.1, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="cooldown_wd_scale"):
+            run_cooldown(
+                from_ckpt=plateau_path,
+                out_ckpt=tmp_path / "bad_scale.pt",
+                mock_labse=True,
+                cooldown_steps=1,
+                cooldown_wd_scale=bad_scale,  # type: ignore[arg-type]
+                batch_size=4,
+                k_neg=8,
+                log_every=0,
+                device_str="cpu",
+            )
+
+    cool_01 = tmp_path / "cool_01.pt"
+    res_01 = run_cooldown(
+        from_ckpt=plateau_path,
+        out_ckpt=cool_01,
+        mock_labse=True,
+        cooldown_steps=2,
+        cooldown_wd_scale=0.1,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_01["cooldown_wd_scale"] == pytest.approx(0.1)
+    assert res_01["ffn_weight_decay"] == pytest.approx(0.10)
+    assert res_01["embed_weight_decay"] == pytest.approx(0.05)
+    assert res_01["attn_weight_decay"] == pytest.approx(0.02)
+
+    ckpt_01 = torch.load(cool_01, map_location="cpu", weights_only=False)
+    assert ckpt_01["metrics"]["cooldown_wd_scale"] == pytest.approx(0.1)
+    pgs_01 = ckpt_01["optimizer_state"]["param_groups"]
+    assert [pg["weight_decay"] for pg in pgs_01] == pytest.approx(
+        [0.001, 0.01, 0.005, 0.002, 0.0, 0.1], abs=1e-10
+    )
+
+    cool_0 = tmp_path / "cool_0.pt"
+    res_0 = run_cooldown(
+        from_ckpt=plateau_path,
+        out_ckpt=cool_0,
+        mock_labse=True,
+        cooldown_steps=2,
+        cooldown_wd_scale=0.0,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_0["cooldown_wd_scale"] == pytest.approx(0.0)
+    ckpt_0 = torch.load(cool_0, map_location="cpu", weights_only=False)
+    assert all(
+        pg["weight_decay"] == 0.0 for pg in ckpt_0["optimizer_state"]["param_groups"]
+    )
+
+    # Plateau checkpoint on disk must remain byte-for-byte identical.
+    plateau_sha_after = hashlib.sha256(plateau_path.read_bytes()).hexdigest()
+    assert plateau_sha_after == plateau_sha_before
+    plateau_obj = torch.load(plateau_path, map_location="cpu", weights_only=False)
+    assert [
+        pg["weight_decay"] for pg in plateau_obj["optimizer_state"]["param_groups"]
+    ] == pytest.approx([0.01, 0.10, 0.05, 0.02, 0.0, 1.0], abs=1e-10)

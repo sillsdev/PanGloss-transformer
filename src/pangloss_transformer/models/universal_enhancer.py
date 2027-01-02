@@ -84,6 +84,30 @@ _SPECIAL_POS_TO_UPOS_ID: dict[str, int] = {
 
 _DEFAULT_USLOT_FALLBACK = USLOT_TO_ID["MOD_DERIV"]
 
+_EMBED_DECAY_NAMES: frozenset[str] = frozenset(
+    {
+        "E_mask",
+        "E_upos.weight",
+        "E_ufeat.weight",
+        "E_uslot.weight",
+        "E_uord.weight",
+        "E_root_upos.weight",
+        "W_sem_64.weight",
+        "W_sem_out.weight",
+    }
+)
+
+
+def _validate_optional_wd(value: float | None, name: str) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(f"{name}={value!r} must be a non-negative float, not bool")
+    val = float(value)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"{name}={value} must be finite and >= 0")
+    return val
+
 
 # ---------------------------------------------------------------------------------------------
 # Configuration
@@ -429,40 +453,54 @@ class UniversalMorphEnhancer(nn.Module):
         weight_decay: float = 0.01,
         *,
         ffn_weight_decay: float | None = None,
+        embed_weight_decay: float | None = None,
+        attn_weight_decay: float | None = None,
     ) -> list[dict[str, Any]]:
         """Separate optimizer parameter groups with strong weight decay on ``delta_root``.
 
-        When ``ffn_weight_decay`` is provided, 2D SwiGLU FFN weight matrices
-        (``blocks.*.ffn.w1/w2/w3.weight``) are split into their own decay group
-        so attention weights (``self_attn.qkv`` / ``self_attn.out``) keep
-        ``weight_decay``. Leaving ``ffn_weight_decay=None`` preserves the exact
-        default 3-group layout for full checkpoint compatibility.
+        Optional overrides split parameters into dedicated named groups:
+          * ``ffn_weight_decay``: 2D SwiGLU FFN weights (``blocks.*.ffn.w1/w2/w3.weight``)
+            in group ``"ffn_decay"``.
+          * ``embed_weight_decay``: ``E_mask`` (1D, otherwise in no-decay!), ``E_upos``,
+            ``E_ufeat``, ``E_uslot``, ``E_uord``, ``E_root_upos``, ``W_sem_64``, and
+            ``W_sem_out`` in group ``"embed_decay"``.
+          * ``attn_weight_decay``: ``blocks.*.self_attn.{qkv,out}.weight`` in group
+            ``"attn_decay"``.
+
+        Leaving all three overrides ``None`` preserves the exact default 3-group layout
+        for full checkpoint compatibility. Norms, biases, and ``delta_root`` keep their
+        existing groups (``0.0`` and ``self.cfg.delta_wd``).
         """
-        if ffn_weight_decay is not None:
-            if isinstance(ffn_weight_decay, bool):
-                raise ValueError(
-                    f"ffn_weight_decay={ffn_weight_decay!r} must be a non-negative float, not bool"
-                )
-            ffn_wd = float(ffn_weight_decay)
-            if not math.isfinite(ffn_wd) or ffn_wd < 0.0:
-                raise ValueError(
-                    f"ffn_weight_decay={ffn_weight_decay} must be finite and >= 0"
-                )
-        else:
-            ffn_wd = None
+        ffn_wd = _validate_optional_wd(ffn_weight_decay, "ffn_weight_decay")
+        embed_wd = _validate_optional_wd(embed_weight_decay, "embed_weight_decay")
+        attn_wd = _validate_optional_wd(attn_weight_decay, "attn_weight_decay")
+
         delta_params: list[nn.Parameter] = []
         decay_params: list[nn.Parameter] = []
         ffn_decay_params: list[nn.Parameter] = []
+        embed_decay_params: list[nn.Parameter] = []
+        attn_decay_params: list[nn.Parameter] = []
         nodecay_params: list[nn.Parameter] = []
         for name, p in self.named_parameters():
             if not p.requires_grad:
                 continue
             if name == "delta_root":
                 delta_params.append(p)
+            elif embed_wd is not None and name in _EMBED_DECAY_NAMES:
+                embed_decay_params.append(p)
             elif p.ndim < 2 or "norm" in name or "bias" in name:
                 nodecay_params.append(p)
             elif ffn_wd is not None and ".ffn." in f".{name}":
                 ffn_decay_params.append(p)
+            elif (
+                attn_wd is not None
+                and name.startswith("blocks.")
+                and (
+                    name.endswith(".self_attn.qkv.weight")
+                    or name.endswith(".self_attn.out.weight")
+                )
+            ):
+                attn_decay_params.append(p)
             else:
                 decay_params.append(p)
         groups: list[dict[str, Any]] = []
@@ -475,6 +513,24 @@ class UniversalMorphEnhancer(nn.Module):
                     "lr": lr,
                     "weight_decay": ffn_wd,
                     "group_name": "ffn_decay",
+                }
+            )
+        if embed_decay_params:
+            groups.append(
+                {
+                    "params": embed_decay_params,
+                    "lr": lr,
+                    "weight_decay": embed_wd,
+                    "group_name": "embed_decay",
+                }
+            )
+        if attn_decay_params:
+            groups.append(
+                {
+                    "params": attn_decay_params,
+                    "lr": lr,
+                    "weight_decay": attn_wd,
+                    "group_name": "attn_decay",
                 }
             )
         if nodecay_params:

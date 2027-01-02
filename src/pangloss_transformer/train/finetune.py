@@ -42,6 +42,8 @@ from ..export.pgmlm1 import (
 )
 from ..models.backbone import EnhancerConfig, TargetMorphEnhancer
 from ..models.vocab import (
+    ID_BOS,
+    ID_EOS,
     ID_PAD,
     ID_UNK,
     SPECIAL_TOKS,
@@ -750,9 +752,12 @@ class TargetSentenceDataset:
         sents: Sequence[Sequence[Any]],
         vocab: MorphVocab,
         device: torch.device | str = "cpu",
+        *,
+        wrap_bos_eos: bool = True,
     ) -> None:
         self.vocab = vocab
         self.device = torch.device(device)
+        self.wrap_bos_eos = bool(wrap_bos_eos)
         all_rd: list[EncodedReading] = []
         self.sent_tok_offsets: list[int] = [0]
         self.tok_rd_offsets: list[int] = [0]
@@ -762,6 +767,12 @@ class TargetSentenceDataset:
 
         for sent in sents:
             slen = 0
+            if self.wrap_bos_eos:
+                all_rd.append(vocab.encode_special(ID_BOS))
+                self.tok_q0.append([1.0])
+                self.tok_is_tgt.append(False)
+                self.tok_rd_offsets.append(len(all_rd))
+                slen += 1
             for ev in sent:
                 if ev.kind == "word" and ev.readings:
                     q0 = vocab.q0_priors(ev.readings)
@@ -777,6 +788,12 @@ class TargetSentenceDataset:
                     all_rd.append(vocab.encode_special(ID_UNK))
                     self.tok_q0.append([1.0])
                     self.tok_is_tgt.append(False)
+                self.tok_rd_offsets.append(len(all_rd))
+                slen += 1
+            if self.wrap_bos_eos:
+                all_rd.append(vocab.encode_special(ID_EOS))
+                self.tok_q0.append([1.0])
+                self.tok_is_tgt.append(False)
                 self.tok_rd_offsets.append(len(all_rd))
                 slen += 1
             self.sent_tok_offsets.append(len(self.tok_is_tgt))
@@ -1060,6 +1077,7 @@ def run_finetune(
     gloss_lookup: GlossVectorLookup | Mapping[str, np.ndarray] | None = None,
     root_glosses: Mapping[str, Any] | None = None,
     overwrite_gloss_seeds: bool = False,
+    wrap_bos_eos: bool = True,
     eval_every: int = 5,
     export_pgmlm1_path: str | Path | None = None,
     grammar_hash_str: str | None = None,
@@ -1177,9 +1195,17 @@ def run_finetune(
         int(x) for x in (bundle.get("unseen_root_ids") or ())
     }
 
-    train_data = TargetSentenceDataset(train_sents, vocab, device=device)
-    select_data = TargetSentenceDataset(select_sents, vocab, device=device)
-    test_data = TargetSentenceDataset(test_sents, vocab, device=device) if test_sents else None
+    train_data = TargetSentenceDataset(
+        train_sents, vocab, device=device, wrap_bos_eos=wrap_bos_eos
+    )
+    select_data = TargetSentenceDataset(
+        select_sents, vocab, device=device, wrap_bos_eos=wrap_bos_eos
+    )
+    test_data = (
+        TargetSentenceDataset(test_sents, vocab, device=device, wrap_bos_eos=wrap_bos_eos)
+        if test_sents
+        else None
+    )
 
     if not unseen_root_ids:
         seen_train_roots = set(train_data.rd["root_id"].detach().cpu().tolist())
@@ -1451,6 +1477,7 @@ def run_finetune(
             int((morph_anchor_w_d > 0).sum().item()) if morph_anchor_w_d is not None else 0
         ),
         "lp_ft_warmup_epochs": int(lp_ft_warmup_epochs),
+        "wrap_bos_eos": bool(wrap_bos_eos),
         "leipzig_seed": leipzig_seed,
         "leipzig_overlay": leipzig_overlay if leipzig_seed else None,
         "leipzig_bridge_version": LEIPZIG_BRIDGE_VERSION if leipzig_seed else None,
