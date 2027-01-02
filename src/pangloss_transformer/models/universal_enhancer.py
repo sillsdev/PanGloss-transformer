@@ -423,10 +423,32 @@ class UniversalMorphEnhancer(nn.Module):
             with torch.no_grad():
                 self.delta_root.zero_()
 
-    def param_groups(self, lr: float, weight_decay: float = 0.01) -> list[dict[str, Any]]:
-        """Separate optimizer parameter groups with strong weight decay on ``delta_root``."""
+    def param_groups(
+        self,
+        lr: float,
+        weight_decay: float = 0.01,
+        *,
+        ffn_weight_decay: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Separate optimizer parameter groups with strong weight decay on ``delta_root``.
+
+        When ``ffn_weight_decay`` is provided, 2D SwiGLU FFN weight matrices
+        (``blocks.*.ffn.w1/w2/w3.weight``) are split into their own decay group
+        so attention weights (``self_attn.qkv`` / ``self_attn.out``) keep
+        ``weight_decay``. Leaving ``ffn_weight_decay=None`` preserves the exact
+        default 3-group layout for full checkpoint compatibility.
+        """
+        if ffn_weight_decay is not None:
+            ffn_wd = float(ffn_weight_decay)
+            if not math.isfinite(ffn_wd) or ffn_wd < 0.0:
+                raise ValueError(
+                    f"ffn_weight_decay={ffn_weight_decay} must be finite and >= 0"
+                )
+        else:
+            ffn_wd = None
         delta_params: list[nn.Parameter] = []
         decay_params: list[nn.Parameter] = []
+        ffn_decay_params: list[nn.Parameter] = []
         nodecay_params: list[nn.Parameter] = []
         for name, p in self.named_parameters():
             if not p.requires_grad:
@@ -435,11 +457,22 @@ class UniversalMorphEnhancer(nn.Module):
                 delta_params.append(p)
             elif p.ndim < 2 or "norm" in name or "bias" in name:
                 nodecay_params.append(p)
+            elif ffn_wd is not None and ".ffn." in f".{name}":
+                ffn_decay_params.append(p)
             else:
                 decay_params.append(p)
         groups: list[dict[str, Any]] = []
         if decay_params:
             groups.append({"params": decay_params, "lr": lr, "weight_decay": weight_decay})
+        if ffn_decay_params:
+            groups.append(
+                {
+                    "params": ffn_decay_params,
+                    "lr": lr,
+                    "weight_decay": ffn_wd,
+                    "group_name": "ffn_decay",
+                }
+            )
         if nodecay_params:
             groups.append({"params": nodecay_params, "lr": lr, "weight_decay": 0.0})
         if delta_params:

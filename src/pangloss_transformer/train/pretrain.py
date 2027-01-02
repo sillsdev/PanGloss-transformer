@@ -318,6 +318,85 @@ def compute_shard_ufeat_counts(
     return compute_shard_counts(data_dir, n_ufeat=n_ufeat)["ufeat_counts"]
 
 
+def _validate_ffn_weight_decay(ffn_weight_decay: float | None) -> float | None:
+    if ffn_weight_decay is None:
+        return None
+    val = float(ffn_weight_decay)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError(f"ffn_weight_decay={ffn_weight_decay} must be finite and >= 0")
+    return val
+
+
+def _load_optimizer_and_scheduler_state(
+    optimizer: torch.optim.Optimizer,
+    scheduler: WSDScheduler,
+    opt_state: Mapping[str, Any],
+    sched_state: Mapping[str, Any],
+    model: UniversalMorphEnhancer,
+    *,
+    saved_ffn_wd: float | None,
+    target_lr: float,
+    target_wd: float,
+    target_ffn_wd: float | None,
+) -> None:
+    """Load optimizer/scheduler states, migrating AdamW groups if FFN split changed."""
+    saved_pgs = opt_state.get("param_groups", [])
+    if len(saved_pgs) == len(optimizer.param_groups):
+        optimizer.load_state_dict(dict(opt_state))
+        scheduler.load_state_dict(sched_state)
+    else:
+        old_groups = model.param_groups(
+            lr=target_lr, weight_decay=target_wd, ffn_weight_decay=saved_ffn_wd
+        )
+        saved_base_lrs = list(sched_state.get("base_lrs", []))
+        if (
+            len(old_groups) != len(saved_pgs)
+            or len(saved_base_lrs) != len(saved_pgs)
+            or any(
+                len(og["params"]) != len(sg["params"])
+                for og, sg in zip(old_groups, saved_pgs, strict=True)
+            )
+        ):
+            # Fall back to PyTorch's standard error message for unexpected mismatches.
+            optimizer.load_state_dict(dict(opt_state))
+            scheduler.load_state_dict(sched_state)
+            return
+        old_info_by_id: dict[int, tuple[int, Mapping[str, Any], float]] = {}
+        for og, sg, old_blr in zip(old_groups, saved_pgs, saved_base_lrs, strict=True):
+            for p, pid in zip(og["params"], sg["params"], strict=True):
+                old_info_by_id[id(p)] = (pid, sg, float(old_blr))
+        saved_states = opt_state.get("state", {})
+        new_pgs: list[dict[str, Any]] = []
+        new_states: dict[int, Any] = {}
+        new_base_lrs: list[float] = []
+        cursor = 0
+        for pg in optimizer.param_groups:
+            if not pg["params"]:
+                continue
+            _, first_old_sg, first_old_blr = old_info_by_id[id(pg["params"][0])]
+            new_ids: list[int] = []
+            for p in pg["params"]:
+                old_pid, _, _ = old_info_by_id[id(p)]
+                if old_pid in saved_states:
+                    new_states[cursor] = saved_states[old_pid]
+                new_ids.append(cursor)
+                cursor += 1
+            pg_copy = {k: v for k, v in first_old_sg.items() if k != "params"}
+            if pg.get("group_name") == "ffn_decay":
+                pg_copy["group_name"] = "ffn_decay"
+            pg_copy["params"] = new_ids
+            new_pgs.append(pg_copy)
+            new_base_lrs.append(first_old_blr)
+        optimizer.load_state_dict({"state": new_states, "param_groups": new_pgs})
+        scheduler.load_state_dict(sched_state)
+        scheduler.base_lrs = new_base_lrs
+
+    if target_ffn_wd is not None:
+        for pg in optimizer.param_groups:
+            if pg.get("group_name") == "ffn_decay":
+                pg["weight_decay"] = float(target_ffn_wd)
+
+
 def _make_adamw(
     param_groups: Sequence[dict[str, Any]],
     *,
@@ -684,68 +763,43 @@ class ShardBatchDataset:
         non_block = device.type == "cuda"
         if ctx_rids:
             rid_arr = np.asarray(ctx_rids, dtype=np.int64)
+            c_root = self.rd_root_id[rid_arr].astype(np.int64, copy=False)
+            c_upos = self.rd_upos_id[rid_arr].astype(np.int64, copy=False)
+            c_root_upos = self.rd_root_upos_id[rid_arr].astype(np.int64, copy=False)
+            c_aff_feat = self.rd_aff_feat_ids[rid_arr].astype(np.int64, copy=False)
+            c_aff_slot = self.rd_aff_slot[rid_arr].astype(np.int64, copy=False)
+            c_aff_ord = self.rd_aff_ord[rid_arr].astype(np.int64, copy=False)
+            c_aff_mask = self.rd_aff_mask[rid_arr]
             if context_noise_prob > 0.0:
-                c_root = self.rd_root_id[rid_arr].astype(np.int64, copy=True)
-                c_upos = self.rd_upos_id[rid_arr].astype(np.int64, copy=True)
-                c_root_upos = self.rd_root_upos_id[rid_arr].astype(np.int64, copy=True)
-                c_aff_feat = self.rd_aff_feat_ids[rid_arr].astype(np.int64, copy=True)
-                c_aff_slot = self.rd_aff_slot[rid_arr].astype(np.int64, copy=True)
-                c_aff_ord = self.rd_aff_ord[rid_arr].astype(np.int64, copy=True)
-                c_aff_mask = self.rd_aff_mask[rid_arr].copy()
                 unk_upos = int(UPOS_TO_ID["UNK"])
                 n_special = len(SPECIAL_TOKS)
-                for idx in range(rid_arr.shape[0]):
-                    if int(c_root[idx]) < n_special:
-                        # Never corrupt PAD/UNK/MASK/UNPARSED/BOS/EOS context tokens.
-                        continue
-                    if py_rng.random() < context_noise_prob:
-                        if py_rng.random() < 0.5:
-                            # Replace unmasked context reading with UNK.
-                            c_root[idx] = ID_UNK
-                            c_upos[idx] = unk_upos
-                            c_root_upos[idx] = unk_upos
+                elig_idx = np.flatnonzero(c_root >= n_special)
+                if elig_idx.size > 0:
+                    np_rng = np.random.default_rng(py_rng.getrandbits(64))
+                    if context_noise_prob >= 1.0:
+                        noisy_idx = elig_idx
+                    else:
+                        noisy_idx = elig_idx[np_rng.random(elig_idx.size) < context_noise_prob]
+                    if noisy_idx.size > 0:
+                        unk_idx = noisy_idx[np_rng.random(noisy_idx.size) < 0.5]
+                        if unk_idx.size > 0:
+                            c_root[unk_idx] = ID_UNK
+                            c_upos[unk_idx] = unk_upos
+                            c_root_upos[unk_idx] = unk_upos
                         # Drop affix features for both UNK-replace and feat-drop modes.
-                        c_aff_feat[idx].fill(-1)
-                        c_aff_slot[idx].fill(0)
-                        c_aff_ord[idx].fill(0)
-                        c_aff_mask[idx].fill(False)
-                readings = {
-                    "root_id": torch.from_numpy(c_root).to(device, non_blocking=non_block),
-                    "upos_id": torch.from_numpy(c_upos).to(device, non_blocking=non_block),
-                    "root_upos_id": torch.from_numpy(c_root_upos).to(
-                        device, non_blocking=non_block
-                    ),
-                    "aff_feat_ids": torch.from_numpy(c_aff_feat).to(
-                        device, non_blocking=non_block
-                    ),
-                    "aff_slot": torch.from_numpy(c_aff_slot).to(device, non_blocking=non_block),
-                    "aff_ord": torch.from_numpy(c_aff_ord).to(device, non_blocking=non_block),
-                    "aff_mask": torch.from_numpy(c_aff_mask).to(device, non_blocking=non_block),
-                }
-            else:
-                readings = {
-                    "root_id": torch.from_numpy(self.rd_root_id[rid_arr].astype(np.int64)).to(
-                        device, non_blocking=non_block
-                    ),
-                    "upos_id": torch.from_numpy(self.rd_upos_id[rid_arr].astype(np.int64)).to(
-                        device, non_blocking=non_block
-                    ),
-                    "root_upos_id": torch.from_numpy(
-                        self.rd_root_upos_id[rid_arr].astype(np.int64)
-                    ).to(device, non_blocking=non_block),
-                    "aff_feat_ids": torch.from_numpy(
-                        self.rd_aff_feat_ids[rid_arr].astype(np.int64)
-                    ).to(device, non_blocking=non_block),
-                    "aff_slot": torch.from_numpy(self.rd_aff_slot[rid_arr].astype(np.int64)).to(
-                        device, non_blocking=non_block
-                    ),
-                    "aff_ord": torch.from_numpy(self.rd_aff_ord[rid_arr].astype(np.int64)).to(
-                        device, non_blocking=non_block
-                    ),
-                    "aff_mask": torch.from_numpy(self.rd_aff_mask[rid_arr]).to(
-                        device, non_blocking=non_block
-                    ),
-                }
+                        c_aff_feat[noisy_idx] = -1
+                        c_aff_slot[noisy_idx] = 0
+                        c_aff_ord[noisy_idx] = 0
+                        c_aff_mask[noisy_idx] = False
+            readings = {
+                "root_id": torch.from_numpy(c_root).to(device, non_blocking=non_block),
+                "upos_id": torch.from_numpy(c_upos).to(device, non_blocking=non_block),
+                "root_upos_id": torch.from_numpy(c_root_upos).to(device, non_blocking=non_block),
+                "aff_feat_ids": torch.from_numpy(c_aff_feat).to(device, non_blocking=non_block),
+                "aff_slot": torch.from_numpy(c_aff_slot).to(device, non_blocking=non_block),
+                "aff_ord": torch.from_numpy(c_aff_ord).to(device, non_blocking=non_block),
+                "aff_mask": torch.from_numpy(c_aff_mask).to(device, non_blocking=non_block),
+            }
             tok_pos = torch.tensor(tok_pos_list, dtype=torch.long).to(
                 device, non_blocking=non_block
             )
@@ -831,6 +885,7 @@ def _run_wsd_training_loop(
     w_ufeat: float,
     mask_inactive_ufeat: bool = False,
     ufeat_norm: str = "mean",
+    ffn_weight_decay: float | None = None,
     schedule: str = "wsd",
     seed: int,
     py_rng: random.Random,
@@ -1128,6 +1183,7 @@ def _run_wsd_training_loop(
         "max_delta_roots": model.cfg.max_delta_roots,
         "mask_inactive_ufeat": bool(mask_inactive_ufeat),
         "ufeat_norm": ufeat_norm,
+        "ffn_weight_decay": None if ffn_weight_decay is None else float(ffn_weight_decay),
         "qk_norm": bool(model.cfg.qk_norm),
     }
 
@@ -1184,6 +1240,7 @@ def run_pretrain(
     qk_norm: bool = False,
     lr: float = 3e-4,
     weight_decay: float = 0.01,
+    ffn_weight_decay: float | None = None,
     warmup_steps: int = 2000,
     min_lr_ratio: float = 0.08,
     schedule: str | None = None,
@@ -1211,6 +1268,7 @@ def run_pretrain(
     """Pretrain ``UniversalMorphEnhancer`` on ``PanGloss-U v2`` shards (WSD or cosine)."""
     if schedule is not None and schedule not in ("wsd", "cosine"):
         raise ValueError(f"invalid schedule {schedule!r}; expected 'wsd' or 'cosine'")
+    eff_ffn_wd_arg = _validate_ffn_weight_decay(ffn_weight_decay)
     enable_fast_cuda(inductor_cache_dir=inductor_cache_dir)
     device = _resolve_device(device_str)
     is_cuda = device.type == "cuda"
@@ -1249,12 +1307,27 @@ def run_pretrain(
             raise ValueError(
                 f"invalid checkpoint schedule {eff_schedule!r}; expected 'wsd' or 'cosine'"
             )
+        ckpt_ffn_wd_raw = (ckpt.get("metrics") or {}).get("ffn_weight_decay")
+        saved_ffn_wd = float(ckpt_ffn_wd_raw) if ckpt_ffn_wd_raw is not None else None
+        eff_ffn_wd = saved_ffn_wd if eff_ffn_wd_arg is None else eff_ffn_wd_arg
         optimizer = _make_adamw(
-            model.param_groups(lr=lr, weight_decay=weight_decay), is_cuda=is_cuda
+            model.param_groups(
+                lr=lr, weight_decay=weight_decay, ffn_weight_decay=eff_ffn_wd
+            ),
+            is_cuda=is_cuda,
         )
-        optimizer.load_state_dict(ckpt["optimizer_state"])
         scheduler = WSDScheduler(optimizer, warmup_steps=warmup_steps, min_lr_ratio=min_lr_ratio)
-        scheduler.load_state_dict(ckpt["scheduler_state"])
+        _load_optimizer_and_scheduler_state(
+            optimizer,
+            scheduler,
+            ckpt["optimizer_state"],
+            ckpt["scheduler_state"],
+            model,
+            saved_ffn_wd=saved_ffn_wd,
+            target_lr=lr,
+            target_wd=weight_decay,
+            target_ffn_wd=eff_ffn_wd,
+        )
         start_step = int(ckpt["step"])
         start_sents = int(ckpt["sents_seen"])
         start_tokens = int(ckpt.get("tokens_seen", 0))
@@ -1307,9 +1380,13 @@ def run_pretrain(
             n_roots=n_roots,
             max_delta_roots=max_delta_roots,
         )
+        eff_ffn_wd = eff_ffn_wd_arg
         model = UniversalMorphEnhancer(cfg, root_freqs=freqs).to(device)
         optimizer = _make_adamw(
-            model.param_groups(lr=lr, weight_decay=weight_decay), is_cuda=is_cuda
+            model.param_groups(
+                lr=lr, weight_decay=weight_decay, ffn_weight_decay=eff_ffn_wd
+            ),
+            is_cuda=is_cuda,
         )
         if eff_schedule == "cosine":
             if max_steps is not None:
@@ -1380,6 +1457,7 @@ def run_pretrain(
         w_ufeat=w_ufeat,
         mask_inactive_ufeat=mask_inactive_ufeat,
         ufeat_norm=ufeat_norm,
+        ffn_weight_decay=eff_ffn_wd,
         schedule=eff_schedule,
         seed=seed,
         py_rng=py_rng,
@@ -1424,6 +1502,7 @@ def run_cooldown(
     w_ufeat: float = 1.0,
     mask_inactive_ufeat: bool = False,
     ufeat_norm: str = "mean",
+    ffn_weight_decay: float | None = None,
     log_every: int = 50,
     compile_model: bool = False,
     inductor_cache_dir: str | None = None,
@@ -1432,6 +1511,7 @@ def run_cooldown(
     """Branch a non-mutating WSD cooldown from a saved stable checkpoint."""
     src_p = Path(from_ckpt).resolve()
     dst_p = Path(out_ckpt).resolve()
+    eff_ffn_wd_arg = _validate_ffn_weight_decay(ffn_weight_decay)
     if src_p == dst_p:
         raise ValueError(
             f"--out-ckpt ({dst_p}) must differ from --from-ckpt ({src_p}) "
@@ -1479,11 +1559,25 @@ def run_cooldown(
         exclude_ids=exclude_ids,
     ).to(device)
 
-    optimizer = _make_adamw(model.param_groups(lr=1e-4, weight_decay=0.01), is_cuda=is_cuda)
-    optimizer.load_state_dict(ckpt["optimizer_state"])
-
+    ckpt_ffn_wd_raw = (ckpt.get("metrics") or {}).get("ffn_weight_decay")
+    saved_ffn_wd = float(ckpt_ffn_wd_raw) if ckpt_ffn_wd_raw is not None else None
+    eff_ffn_wd = saved_ffn_wd if eff_ffn_wd_arg is None else eff_ffn_wd_arg
+    optimizer = _make_adamw(
+        model.param_groups(lr=1e-4, weight_decay=0.01, ffn_weight_decay=eff_ffn_wd),
+        is_cuda=is_cuda,
+    )
     stable_sched = WSDScheduler(optimizer, warmup_steps=0, min_lr_ratio=min_lr_ratio)
-    stable_sched.load_state_dict(ckpt["scheduler_state"])
+    _load_optimizer_and_scheduler_state(
+        optimizer,
+        stable_sched,
+        ckpt["optimizer_state"],
+        ckpt["scheduler_state"],
+        model,
+        saved_ffn_wd=saved_ffn_wd,
+        target_lr=1e-4,
+        target_wd=0.01,
+        target_ffn_wd=eff_ffn_wd,
+    )
     if cooldown_steps is not None:
         decay_steps = max(1, int(cooldown_steps))
     elif cooldown_sents is not None:
@@ -1563,6 +1657,7 @@ def run_cooldown(
         w_ufeat=w_ufeat,
         mask_inactive_ufeat=mask_inactive_ufeat,
         ufeat_norm=ufeat_norm,
+        ffn_weight_decay=eff_ffn_wd,
         schedule="wsd",
         seed=seed,
         py_rng=py_rng,
@@ -1621,6 +1716,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_pre.add_argument("--qk-norm", action="store_true")
     p_pre.add_argument("--lr", type=float, default=3e-4)
     p_pre.add_argument("--weight-decay", type=float, default=0.01)
+    p_pre.add_argument(
+        "--ffn-weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional separate weight decay for 2D SwiGLU FFN weights "
+            "(defaults to --weight-decay)."
+        ),
+    )
     p_pre.add_argument("--warmup-steps", type=int, default=2000)
     p_pre.add_argument("--min-lr-ratio", type=float, default=0.08)
     p_pre.add_argument(
@@ -1671,6 +1775,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_cool.add_argument("--w-ufeat", type=float, default=1.0)
     p_cool.add_argument("--mask-inactive-ufeat", action="store_true")
     p_cool.add_argument("--ufeat-norm", choices=["mean", "sum"], default="mean")
+    p_cool.add_argument(
+        "--ffn-weight-decay",
+        type=float,
+        default=None,
+        help="Optional separate weight decay for 2D SwiGLU FFN weights.",
+    )
     p_cool.add_argument("--log-every", type=int, default=50)
     p_cool.add_argument("--compile", action="store_true")
     p_cool.add_argument("--inductor-cache-dir", default=None)
@@ -1704,6 +1814,7 @@ def main(argv: list[str] | None = None) -> int:
             qk_norm=args.qk_norm,
             lr=args.lr,
             weight_decay=args.weight_decay,
+            ffn_weight_decay=args.ffn_weight_decay,
             warmup_steps=args.warmup_steps,
             min_lr_ratio=args.min_lr_ratio,
             schedule=args.schedule,
@@ -1750,6 +1861,7 @@ def main(argv: list[str] | None = None) -> int:
             w_ufeat=args.w_ufeat,
             mask_inactive_ufeat=args.mask_inactive_ufeat,
             ufeat_norm=args.ufeat_norm,
+            ffn_weight_decay=args.ffn_weight_decay,
             log_every=args.log_every,
             compile_model=args.compile,
             inductor_cache_dir=args.inductor_cache_dir,

@@ -48,6 +48,8 @@ def test_subcommand_help_works_without_torch(
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
     assert "usage:" in captured.out
+    if argv[0] in ("pretrain", "cooldown"):
+        assert "--ffn-weight-decay" in captured.out
 
 
 def test_eval_pareto_formats_wrapped_and_list_json(

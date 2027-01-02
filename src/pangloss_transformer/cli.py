@@ -497,6 +497,7 @@ def _cmd_pretrain(args: argparse.Namespace) -> int:
             qk_norm=bool(args.qk_norm),
             lr=args.lr,
             weight_decay=args.weight_decay,
+            ffn_weight_decay=args.ffn_weight_decay,
             warmup_steps=args.warmup_steps,
             min_lr_ratio=args.min_lr_ratio,
             schedule=args.schedule,
@@ -561,6 +562,7 @@ def _cmd_cooldown(args: argparse.Namespace) -> int:
             w_ufeat=args.w_ufeat,
             mask_inactive_ufeat=bool(args.mask_inactive_ufeat),
             ufeat_norm=args.ufeat_norm,
+            ffn_weight_decay=args.ffn_weight_decay,
             log_every=args.log_every,
             compile_model=bool(args.compile),
             inductor_cache_dir=args.inductor_cache_dir,
@@ -1246,6 +1248,15 @@ def build_parser() -> argparse.ArgumentParser:
     pretrain_parser.add_argument("--qk-norm", action="store_true")
     pretrain_parser.add_argument("--lr", type=float, default=3e-4)
     pretrain_parser.add_argument("--weight-decay", type=float, default=0.01)
+    pretrain_parser.add_argument(
+        "--ffn-weight-decay",
+        type=float,
+        default=None,
+        help=(
+            "Optional separate weight decay for 2D SwiGLU FFN weights "
+            "(defaults to --weight-decay)."
+        ),
+    )
     pretrain_parser.add_argument("--warmup-steps", type=int, default=2000)
     pretrain_parser.add_argument("--min-lr-ratio", type=float, default=0.08)
     pretrain_parser.add_argument(
@@ -1311,6 +1322,12 @@ def build_parser() -> argparse.ArgumentParser:
     cooldown_parser.add_argument("--w-ufeat", type=float, default=1.0)
     cooldown_parser.add_argument("--mask-inactive-ufeat", action="store_true")
     cooldown_parser.add_argument("--ufeat-norm", choices=("mean", "sum"), default="mean")
+    cooldown_parser.add_argument(
+        "--ffn-weight-decay",
+        type=float,
+        default=None,
+        help="Optional separate weight decay for 2D SwiGLU FFN weights.",
+    )
     cooldown_parser.add_argument("--log-every", type=int, default=50)
     cooldown_parser.add_argument("--compile", action="store_true")
     cooldown_parser.add_argument("--inductor-cache-dir", default=None)

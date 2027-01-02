@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import random
+import time
 from pathlib import Path
 
 import numpy as np
@@ -524,3 +525,258 @@ def test_pretrain_resume_infers_cosine_schedule(tmp_path: Path) -> None:
         device_str="cpu",
     )
     assert res4["schedule"] == "wsd"
+
+
+def test_vectorized_context_noise_semantics_zero_rng_and_speed(tmp_path: Path) -> None:
+    shard_path = _write_synthetic_shards(tmp_path / "shards", n_roots=200, n_sents=64, sent_len=128)
+    ds = ShardBatchDataset(shard_path)
+    # Place BOS/EOS at sentence boundaries to verify special tokens are never corrupted.
+    for si in range(ds.n_sents):
+        s0 = int(ds.sent_tok_offsets[si])
+        s1 = int(ds.sent_tok_offsets[si + 1])
+        ds.rd_root_id[s0] = ID_BOS
+        ds.rd_root_id[s1 - 1] = ID_EOS
+
+    idxs = list(range(ds.n_sents))
+    n_total = ds.n_sents * 128
+
+    # context_noise_prob=0.0 must consume zero RNG draws beyond token masking.
+    rng_clean = random.Random(123)
+    clean_batch = ds.collate_batch(
+        idxs,
+        device=torch.device("cpu"),
+        mask_prob=0.15,
+        context_noise_prob=0.0,
+        py_rng=rng_clean,
+    )
+    expected_rng = random.Random(123)
+    for _ in range(n_total):
+        expected_rng.random()
+    assert rng_clean.getstate() == expected_rng.getstate()
+    assert (clean_batch["readings"]["root_id"] != ID_UNK).all()
+    assert clean_batch["readings"]["aff_mask"].all()
+
+    # Over 6 batches (~40k+ unmasked non-special tokens), p=0.02 corrupts ~2% of eligible tokens,
+    # never corrupts special/masked tokens, and runs quickly.
+    n_iters = 6
+    n_elig = 0
+    n_corrupt = 0
+    n_unk = 0
+    t0 = time.perf_counter()
+    for seed in range(n_iters):
+        batch = ds.collate_batch(
+            idxs,
+            device=torch.device("cpu"),
+            mask_prob=0.15,
+            context_noise_prob=0.02,
+            py_rng=random.Random(1000 + seed),
+        )
+        r = batch["readings"]
+        ctx_root = r["root_id"]
+        ctx_aff_mask = r["aff_mask"].squeeze(-1)
+        ctx_feat = r["aff_feat_ids"].reshape(ctx_root.numel(), -1)
+        ctx_slot = r["aff_slot"].squeeze(-1)
+        ctx_ord = r["aff_ord"].squeeze(-1)
+
+        # Special tokens (BOS/EOS) must stay untouched.
+        special_mask = (ctx_root == ID_BOS) | (ctx_root == ID_EOS)
+        assert ctx_aff_mask[special_mask].all()
+        assert (ctx_feat[special_mask] >= 0).all()
+
+        # Masked target root IDs must remain strictly non-special/non-UNK.
+        masked_targets = batch["tgt_root_ids"][batch["masked_pos"]]
+        assert (masked_targets != ID_UNK).all()
+
+        # Eligible count comes from the corresponding uncorrupted positions.
+        orig_ctx_roots = ds.rd_root_id[
+            torch.nonzero(~batch["masked_pos"], as_tuple=False).numpy()[:, 0] * 128
+            + torch.nonzero(~batch["masked_pos"], as_tuple=False).numpy()[:, 1]
+        ]
+        elig_mask = torch.from_numpy(orig_ctx_roots >= len(SPECIAL_TOKS))
+        corrupt_mask = elig_mask & ~ctx_aff_mask
+        n_elig += int(elig_mask.sum().item())
+        n_corrupt += int(corrupt_mask.sum().item())
+        n_unk += int((corrupt_mask & (ctx_root == ID_UNK)).sum().item())
+
+        # Corrupted entries must have affix features/slot/ord fully cleared.
+        assert (ctx_feat[corrupt_mask] == -1).all()
+        assert (ctx_slot[corrupt_mask] == 0).all()
+        assert (ctx_ord[corrupt_mask] == 0).all()
+
+    elapsed_s = time.perf_counter() - t0
+    frac_corrupt = n_corrupt / max(1, n_elig)
+    frac_unk = n_unk / max(1, n_corrupt)
+    assert 0.012 <= frac_corrupt <= 0.028, f"frac_corrupt={frac_corrupt:.4f}"
+    assert 0.35 <= frac_unk <= 0.65, f"frac_unk={frac_unk:.4f}"
+    assert elapsed_s < 5.0, f"vectorized collate_batch too slow: {elapsed_s:.3f}s"
+
+
+def test_ffn_weight_decay_splits_groups_and_wires_pretrain_cooldown(tmp_path: Path) -> None:
+    cfg = UniversalEnhancerConfig(
+        d_model=32,
+        n_layers=2,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        n_roots=24,
+        qk_norm=True,
+    )
+    model = UniversalMorphEnhancer(cfg)
+
+    def _wd_by_name(groups: list[dict]) -> dict[str, float]:
+        id_to_name = {id(p): name for name, p in model.named_parameters()}
+        out: dict[str, float] = {}
+        for g in groups:
+            for p in g["params"]:
+                out[id_to_name[id(p)]] = float(g["weight_decay"])
+        return out
+
+    # Default (ffn_weight_decay=None): backwards-compatible 3-group layout.
+    default_groups = model.param_groups(lr=1e-3, weight_decay=0.01)
+    assert len(default_groups) == 3
+    wds_default = _wd_by_name(default_groups)
+    assert wds_default["blocks.0.self_attn.qkv.weight"] == pytest.approx(0.01)
+    assert wds_default["blocks.0.self_attn.out.weight"] == pytest.approx(0.01)
+    assert wds_default["blocks.0.ffn.w1.weight"] == pytest.approx(0.01)
+    assert wds_default["blocks.0.ffn.w2.weight"] == pytest.approx(0.01)
+    assert wds_default["blocks.0.ffn.w3.weight"] == pytest.approx(0.01)
+
+    # Split mode: FFN 2D weights get ffn_weight_decay while attention keeps weight_decay.
+    split_groups = model.param_groups(lr=1e-3, weight_decay=0.01, ffn_weight_decay=0.05)
+    assert len(split_groups) == 4
+    wds_split = _wd_by_name(split_groups)
+    for li in range(cfg.n_layers):
+        assert wds_split[f"blocks.{li}.self_attn.qkv.weight"] == pytest.approx(0.01)
+        assert wds_split[f"blocks.{li}.self_attn.out.weight"] == pytest.approx(0.01)
+        assert wds_split[f"blocks.{li}.ffn.w1.weight"] == pytest.approx(0.05)
+        assert wds_split[f"blocks.{li}.ffn.w2.weight"] == pytest.approx(0.05)
+        assert wds_split[f"blocks.{li}.ffn.w3.weight"] == pytest.approx(0.05)
+        assert wds_split[f"blocks.{li}.self_attn.q_norm.weight"] == pytest.approx(0.0)
+        assert wds_split[f"blocks.{li}.norm2.weight"] == pytest.approx(0.0)
+    assert wds_split["delta_root"] == pytest.approx(cfg.delta_wd)
+
+    with pytest.raises(ValueError, match="ffn_weight_decay"):
+        model.param_groups(lr=1e-3, weight_decay=0.01, ffn_weight_decay=-0.01)
+    with pytest.raises(ValueError, match="ffn_weight_decay"):
+        model.param_groups(lr=1e-3, weight_decay=0.01, ffn_weight_decay=float("nan"))
+
+    # End-to-end pretrain -> resume -> cooldown wiring.
+    data_dir = tmp_path / "shards"
+    _write_synthetic_shards(data_dir, n_roots=24, n_sents=16, sent_len=6)
+
+    pre_dir = tmp_path / "pre_split"
+    res_pre = run_pretrain(
+        data_dir=data_dir,
+        out_dir=pre_dir,
+        mock_labse=True,
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        qk_norm=True,
+        weight_decay=0.01,
+        ffn_weight_decay=0.05,
+        warmup_steps=1,
+        batch_size=4,
+        max_steps=2,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_pre["ffn_weight_decay"] == pytest.approx(0.05)
+    pre_ckpt = torch.load(pre_dir / "stable_last.pt", map_location="cpu", weights_only=False)
+    pre_pgs = pre_ckpt["optimizer_state"]["param_groups"]
+    assert len(pre_pgs) == 4
+    ffn_pg = [pg for pg in pre_pgs if pg.get("group_name") == "ffn_decay"]
+    assert len(ffn_pg) == 1
+    assert ffn_pg[0]["weight_decay"] == pytest.approx(0.05)
+    assert pre_pgs[0]["weight_decay"] == pytest.approx(0.01)
+
+    # Resume with ffn_weight_decay=None preserves the 4-group split and 0.05 decay.
+    resumed_dir = tmp_path / "pre_resumed"
+    res_resume = run_pretrain(
+        data_dir=data_dir,
+        out_dir=resumed_dir,
+        resume_ckpt=pre_dir / "stable_last.pt",
+        mock_labse=True,
+        sem_dim=16,
+        batch_size=4,
+        max_steps=1,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_resume["ffn_weight_decay"] == pytest.approx(0.05)
+
+    # Cooldown overrides ffn_weight_decay cleanly when explicitly specified.
+    cool_path = tmp_path / "cool_split.pt"
+    res_cool = run_cooldown(
+        from_ckpt=pre_dir / "stable_last.pt",
+        out_ckpt=cool_path,
+        mock_labse=True,
+        cooldown_steps=2,
+        ffn_weight_decay=0.02,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_cool["ffn_weight_decay"] == pytest.approx(0.02)
+    cool_ckpt = torch.load(cool_path, map_location="cpu", weights_only=False)
+    cool_ffn_pg = [
+        pg
+        for pg in cool_ckpt["optimizer_state"]["param_groups"]
+        if pg.get("group_name") == "ffn_decay"
+    ]
+    assert len(cool_ffn_pg) == 1
+    assert cool_ffn_pg[0]["weight_decay"] == pytest.approx(0.02)
+
+    # Cooldown from a default 3-group checkpoint can opt into ffn_weight_decay cleanly.
+    base_dir = tmp_path / "pre_base"
+    run_pretrain(
+        data_dir=data_dir,
+        out_dir=base_dir,
+        mock_labse=True,
+        d_model=32,
+        n_layers=1,
+        n_heads=4,
+        d_ff=64,
+        sem_dim=16,
+        sem_bottleneck=8,
+        weight_decay=0.01,
+        warmup_steps=1,
+        batch_size=4,
+        max_steps=2,
+        k_neg=8,
+        milestones=[],
+        log_every=0,
+        device_str="cpu",
+    )
+    migrated_cool = tmp_path / "cool_migrated.pt"
+    res_mig = run_cooldown(
+        from_ckpt=base_dir / "stable_last.pt",
+        out_ckpt=migrated_cool,
+        mock_labse=True,
+        cooldown_steps=2,
+        ffn_weight_decay=0.04,
+        batch_size=4,
+        k_neg=8,
+        log_every=0,
+        device_str="cpu",
+    )
+    assert res_mig["ffn_weight_decay"] == pytest.approx(0.04)
+    mig_ckpt = torch.load(migrated_cool, map_location="cpu", weights_only=False)
+    mig_pgs = mig_ckpt["optimizer_state"]["param_groups"]
+    assert len(mig_pgs) == 4
+    assert mig_pgs[0]["weight_decay"] == pytest.approx(0.01)
+    mig_ffn_pg = [pg for pg in mig_pgs if pg.get("group_name") == "ffn_decay"]
+    assert len(mig_ffn_pg) == 1
+    assert mig_ffn_pg[0]["weight_decay"] == pytest.approx(0.04)
+    # AdamW step counter preserved across migration (2 pretrain + 2 cooldown = 4).
+    first_ffn_pid = mig_ffn_pg[0]["params"][0]
+    assert int(mig_ckpt["optimizer_state"]["state"][first_ffn_pid]["step"]) == 4
